@@ -18,6 +18,7 @@ function fixture(initial) {
   let transform;
   let oauth;
   let calls = 0;
+  let disposed = 0;
   const queue = [];
   const hooks = {};
   const state = {
@@ -25,7 +26,7 @@ function fixture(initial) {
     fetch: async token => [{ id: token, name: token, supportsToolCall: true }],
   };
   const editor = { get: () => record, add: next => { record = { provider: next.info, models: next.models, sourceConnection: next.sourceConnection }; } };
-  const registration = () => ({ dispose: async () => {} });
+  const registration = () => ({ dispose: async () => { disposed++; } });
   const ctx = {
     options: {}, location: { directory: "/fixture" },
     integration: {
@@ -48,7 +49,10 @@ function fixture(initial) {
         } finally { signal.removeEventListener("abort", wake); }
       }
     },
-    session: { hook: async (name, fn) => { hooks[name] = fn; return registration(); } }
+    session: { hook: async (name, fn) => {
+      if (state.failHook === name) throw new Error("fixture registration failure");
+      hooks[name] = fn; return registration();
+    } }
   };
   const shared = {
     PROVIDER_ID: "codebuddy",
@@ -63,7 +67,7 @@ function fixture(initial) {
   const emit = () => { queue.push({ type: "credential.switched", location: ctx.location }); pending?.(); };
   return {
     state, hooks, setup: () => createV2Definition(shared).setup(ctx),
-    record: () => record, oauth: () => oauth, calls: () => calls, emit,
+    record: () => record, oauth: () => oauth, calls: () => calls, disposed: () => disposed, emit,
     switchTo(id) { active = id ? connection(id) : undefined; state.credential = id ? credential(id) : undefined; }
   };
 }
@@ -145,4 +149,11 @@ test("plugin cleanup aborts an active catalog fetch", async () => {
   await until(() => h.calls() >= 2);
   await cleanup();
   assert.equal(aborted, true);
+});
+
+test("partial setup failure disposes all completed registrations", async () => {
+  const h = fixture(connection("a"));
+  h.state.failHook = "http.response";
+  await assert.rejects(h.setup(), /fixture registration failure/);
+  assert.equal(h.disposed(), 3);
 });

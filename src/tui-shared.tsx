@@ -94,13 +94,14 @@ export function themeColor(value: unknown, fallback: RGBA): RGBA {
 export function ModelCatalog(props: {
   palette: () => ThemePalette;
   models: () => CatalogModel[];
+  showEmpty?: boolean;
 }) {
   const palette = props.palette;
   const [open, setOpen] = createSignal(false);
   const [hoveredModelID, setHoveredModelID] = createSignal<string>();
 
   return (
-    <Show when={props.models().length > 0}>
+    <Show when={props.showEmpty || props.models().length > 0}>
       <box gap={0}>
         <box
           flexDirection="row"
@@ -112,11 +113,14 @@ export function ModelCatalog(props: {
         >
           <text fg={palette().text}>{open() ? "▼" : "▶"}</text>
           <text fg={palette().text}>
-            <b>CodeBuddy 模型</b>
+            <b>CodeBuddy 模型 ({props.models().length})</b>
           </text>
         </box>
         <Show when={open()}>
           <box gap={0}>
+            <Show when={props.models().length === 0}>
+              <text fg={palette().textMuted}>暂无可用模型；请检查认证或模型发现状态。</text>
+            </Show>
             <For each={props.models()}>
               {(model) => {
                 const hasDetails = model.descriptionZh || model.hover?.textZh;

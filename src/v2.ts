@@ -165,250 +165,250 @@ export function createV2Definition(shared: CodeBuddyShared) {
       const environment = resolveTrustedEnvironment((ctx.options as Record<string, unknown>)?.baseURL);
       const lifecycle = new AbortController();
       const registrations: Array<{ dispose(): Promise<void> }> = [];
+      let eventTask: Promise<void> | undefined;
+      let modelRefresh: Promise<void> | undefined;
+      const cleanup = async () => {
+        lifecycle.abort();
+        await eventTask;
+        await modelRefresh?.catch(() => {});
+        for (const registration of registrations.splice(0).reverse()) {
+          try { await registration.dispose(); }
+          catch { console.warn("[codebuddy] Plugin registration cleanup failed"); }
+        }
+      };
 
       const source: {
         models: V2Model[];
         connection?: ConnectionInfo;
       } = { models: [] };
 
-      // 1. OAuth integration (IOA browser login + refresh)
-      registrations.push(await ctx.integration.transform((editor: IntegrationEditor) => {
-        const registration: IntegrationMethodRegistration = {
-          integrationID: shared.PROVIDER_ID,
-          method: {
-            id: "ioa",
-            type: "oauth",
-            label: "IOA 登录 (浏览器)",
-          },
-          async authorize() {
-            const expiresAt = Date.now() + 10 * 60 * 1000;
-            const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10 * 60 * 1000)]);
-            const authState = await shared.requestAuthState(environment, signal);
-            return {
-              url: authState.url,
-              instructions: "请在浏览器中完成 IOA 登录",
-              expiresAt,
-              mode: "auto" as const,
-              callback: (async () => {
-                const tokenData = await shared.pollForToken(
-                  authState.state,
-                  expiresAt,
-                  signal,
-                  environment,
-                );
-                if (!tokenData) throw new Error("IOA 登录超时或失败");
-                return {
-                  type: "oauth" as const,
-                  methodID: Integration.MethodID.make("ioa"),
-                  access: tokenData.accessToken,
-                  refresh: tokenData.refreshToken || "",
-                  expires: tokenData.expiresIn
-                    ? Date.now() + tokenData.expiresIn * 1000
-                    : Date.now() + 24 * 60 * 60 * 1000,
-                  metadata: { codebuddyOrigin: environment.serverUrl },
-                } satisfies Credential.OAuth;
-              })(),
-            };
-          },
-          async refresh(credential: Credential.OAuth) {
-            assertCredentialOrigin(credential.metadata, environment);
-            if (!credential.refresh) throw new Error("CodeBuddy credential cannot be refreshed; sign in again");
-            const refreshed = await shared.refreshAccessToken(
-              credential.refresh,
-              environment,
-              AbortSignal.any([lifecycle.signal, AbortSignal.timeout(15_000)]),
-            );
-            if (!refreshed?.accessToken) {
-              throw new Error("Token 刷新失败，请重新登录");
-            }
-            return {
-              type: "oauth" as const,
-              methodID: credential.methodID as Credential.OAuth["methodID"],
-              access: refreshed.accessToken,
-              refresh: refreshed.refreshToken || credential.refresh,
-              expires: refreshed.expiresIn
-                ? Date.now() + refreshed.expiresIn * 1000
-                : Date.now() + 24 * 60 * 60 * 1000,
-              metadata: credential.metadata,
-            } satisfies Credential.OAuth;
-          },
-        };
-        editor.method.update(registration);
-      }));
-
-      // 2. Provider + dynamic models via /v3/config
-      let modelRefresh: Promise<void> | undefined;
-      let refreshPending = false;
-      const loadModels = (): Promise<void> => {
-        if (lifecycle.signal.aborted) return Promise.resolve();
-        if (modelRefresh) {
-          refreshPending = true;
-          return modelRefresh;
-        }
-        modelRefresh = (async () => {
-          do {
-            refreshPending = false;
-            let active: Awaited<ReturnType<typeof resolveActiveCredential>> = {};
-            let remote: RemoteModelLike[] = [];
-            try {
-              active = await resolveActiveCredential(ctx, shared, environment);
-              if (active.token) remote = await shared.fetchRemoteModels(
-                active.token, environment,
-                AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5_000)]),
+      try {
+        // 1. OAuth integration (IOA browser login + refresh)
+        registrations.push(await ctx.integration.transform((editor: IntegrationEditor) => {
+          const registration: IntegrationMethodRegistration = {
+            integrationID: shared.PROVIDER_ID,
+            method: {
+              id: "ioa",
+              type: "oauth",
+              label: "IOA 登录 (浏览器)",
+            },
+            async authorize() {
+              const expiresAt = Date.now() + 10 * 60 * 1000;
+              const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10 * 60 * 1000)]);
+              const authState = await shared.requestAuthState(environment, signal);
+              return {
+                url: authState.url,
+                instructions: "请在浏览器中完成 IOA 登录",
+                expiresAt,
+                mode: "auto" as const,
+                callback: (async () => {
+                  const tokenData = await shared.pollForToken(
+                    authState.state,
+                    expiresAt,
+                    signal,
+                    environment,
+                  );
+                  if (!tokenData) throw new Error("IOA 登录超时或失败");
+                  return {
+                    type: "oauth" as const,
+                    methodID: Integration.MethodID.make("ioa"),
+                    access: tokenData.accessToken,
+                    refresh: tokenData.refreshToken || "",
+                    expires: tokenData.expiresIn
+                      ? Date.now() + tokenData.expiresIn * 1000
+                      : Date.now() + 24 * 60 * 60 * 1000,
+                    metadata: { codebuddyOrigin: environment.serverUrl },
+                  } satisfies Credential.OAuth;
+                })(),
+              };
+            },
+            async refresh(credential: Credential.OAuth) {
+              assertCredentialOrigin(credential.metadata, environment);
+              if (!credential.refresh) throw new Error("CodeBuddy credential cannot be refreshed; sign in again");
+              const refreshed = await shared.refreshAccessToken(
+                credential.refresh,
+                environment,
+                AbortSignal.any([lifecycle.signal, AbortSignal.timeout(15_000)]),
               );
-            } catch (error) {
+              if (!refreshed?.accessToken) {
+                throw new Error("Token 刷新失败，请重新登录");
+              }
+              return {
+                type: "oauth" as const,
+                methodID: credential.methodID as Credential.OAuth["methodID"],
+                access: refreshed.accessToken,
+                refresh: refreshed.refreshToken || credential.refresh,
+                expires: refreshed.expiresIn
+                  ? Date.now() + refreshed.expiresIn * 1000
+                  : Date.now() + 24 * 60 * 60 * 1000,
+                metadata: credential.metadata,
+              } satisfies Credential.OAuth;
+            },
+          };
+          editor.method.update(registration);
+        }));
+
+        // 2. Provider + dynamic models via /v3/config
+        let refreshPending = false;
+        const loadModels = (): Promise<void> => {
+          if (lifecycle.signal.aborted) return Promise.resolve();
+          if (modelRefresh) {
+            refreshPending = true;
+            return modelRefresh;
+          }
+          modelRefresh = (async () => {
+            do {
+              refreshPending = false;
+              let active: Awaited<ReturnType<typeof resolveActiveCredential>> = {};
+              let remote: RemoteModelLike[] = [];
+              try {
+                active = await resolveActiveCredential(ctx, shared, environment);
+                if (active.token) remote = await shared.fetchRemoteModels(
+                  active.token, environment,
+                  AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5_000)]),
+                );
+              } catch (error) {
+                if (lifecycle.signal.aborted) return;
+                if (canKeepCatalog(error, connectionKey(source.connection), connectionKey(active.connection))) {
+                  console.warn("[codebuddy] Model discovery temporarily unavailable; retaining current inventory");
+                  continue;
+                }
+                active = {};
+                remote = [];
+                console.warn("[codebuddy] Model discovery unavailable; check authentication and configuration");
+              }
               if (lifecycle.signal.aborted) return;
-              if (canKeepCatalog(error, connectionKey(source.connection), connectionKey(active.connection))) {
-                console.warn("[codebuddy] Model discovery temporarily unavailable; retaining current inventory");
+              const current = await ctx.integration.connection.active(shared.PROVIDER_ID);
+              if (lifecycle.signal.aborted) return;
+              if (active.connection && connectionKey(active.connection) !== connectionKey(current)) {
+                refreshPending = true;
                 continue;
               }
-              active = {};
-              remote = [];
-              console.warn("[codebuddy] Model discovery unavailable; check authentication and configuration");
-            }
-            if (lifecycle.signal.aborted) return;
-            const current = await ctx.integration.connection.active(shared.PROVIDER_ID);
-            if (lifecycle.signal.aborted) return;
-            if (active.connection && connectionKey(active.connection) !== connectionKey(current)) {
-              refreshPending = true;
-              continue;
-            }
-            // Prepare the complete snapshot before changing its account association.
-            // A malformed remote model must not bind the previous inventory to a new account.
-            let models: V2Model[];
-            try {
-              models = remote.map(m => toV2Model(m, shared));
-            } catch {
-              models = [];
-              active = {};
-              console.warn("[codebuddy] Invalid model metadata; clearing inventory");
-            }
-            source.models = models;
-            source.connection = active.connection;
-            await ctx.provider.reload();
-          } while (refreshPending && !lifecycle.signal.aborted);
-        })().finally(() => { modelRefresh = undefined; });
-        return modelRefresh;
-      };
+              // Prepare the complete snapshot before changing its account association.
+              // A malformed remote model must not bind the previous inventory to a new account.
+              let models: V2Model[];
+              try {
+                models = remote.map(m => toV2Model(m, shared));
+              } catch {
+                models = [];
+                active = {};
+                console.warn("[codebuddy] Invalid model metadata; clearing inventory");
+              }
+              source.models = models;
+              source.connection = active.connection;
+              await ctx.provider.reload();
+            } while (refreshPending && !lifecycle.signal.aborted);
+          })().finally(() => { modelRefresh = undefined; });
+          return modelRefresh;
+        };
 
-      registrations.push(await ctx.provider.transform((editor) => {
-        const existing = editor.get(shared.PROVIDER_ID);
-        const configured = existing?.provider.settings?.baseURL;
-        if (configured !== undefined && resolveTrustedEnvironment(configured).serverUrl !== environment.serverUrl) {
-          throw new Error("CodeBuddy provider baseURL must match plugins[].options.baseURL");
-        }
-        // Replace the source definition atomically, including its credential connection.
-        // OpenCode applies explicit model overlays later in its model registry.
-        editor.add({
-          info: {
-            ...(existing?.provider ?? Provider.Info.empty(providerID)),
-            name: existing?.provider.name || "CodeBuddy",
-            activation: existing?.provider.activation ?? "auto",
-            integrationID: Integration.ID.make(shared.PROVIDER_ID),
-            package: existing?.provider.package || "@opencode/ai/providers/openai-compatible",
-            settings: { ...existing?.provider.settings, baseURL: `${environment.serverUrl}/v2` },
-          },
-          models: source.models,
-          ...(source.connection ? { sourceConnection: source.connection } : {}),
-        });
-      }));
-
-      const eventTask = (async () => {
-        for await (const event of ctx.event.subscribe({ signal: lifecycle.signal })) {
-          if (!["integration.updated", "credential.updated", "credential.switched"].includes(event.type)) continue;
-          if (event.location && event.location.directory !== ctx.location.directory) continue;
-          // LocationPublicRef in older SDKs does not always expose a workspace ID.
-          if (event.location && "workspaceID" in event.location && "workspaceID" in ctx.location &&
-              event.location.workspaceID !== ctx.location.workspaceID) continue;
-          void loadModels().catch(() => {
-            if (!lifecycle.signal.aborted) console.warn("[codebuddy] Model registry refresh failed");
+        registrations.push(await ctx.provider.transform((editor) => {
+          const existing = editor.get(shared.PROVIDER_ID);
+          const configured = existing?.provider.settings?.baseURL;
+          if (configured !== undefined && resolveTrustedEnvironment(configured).serverUrl !== environment.serverUrl) {
+            throw new Error("CodeBuddy provider baseURL must match plugins[].options.baseURL");
+          }
+          // Replace the source definition atomically, including its credential connection.
+          // OpenCode applies explicit model overlays later in its model registry.
+          editor.add({
+            info: {
+              ...(existing?.provider ?? Provider.Info.empty(providerID)),
+              name: existing?.provider.name || "CodeBuddy",
+              activation: existing?.provider.activation ?? "auto",
+              integrationID: Integration.ID.make(shared.PROVIDER_ID),
+              package: existing?.provider.package || "@opencode/ai/providers/openai-compatible",
+              settings: { ...existing?.provider.settings, baseURL: `${environment.serverUrl}/v2` },
+            },
+            models: source.models,
+            ...(source.connection ? { sourceConnection: source.connection } : {}),
           });
-        }
-      })().catch(() => {
-        if (!lifecycle.signal.aborted) console.warn("[codebuddy] Integration event subscription failed");
-      });
+        }));
 
-      try {
+        eventTask = (async () => {
+          for await (const event of ctx.event.subscribe({ signal: lifecycle.signal })) {
+            if (!["integration.updated", "credential.updated", "credential.switched"].includes(event.type)) continue;
+            if (event.location && event.location.directory !== ctx.location.directory) continue;
+            // LocationPublicRef in older SDKs does not always expose a workspace ID.
+            if (event.location && "workspaceID" in event.location && "workspaceID" in ctx.location &&
+                event.location.workspaceID !== ctx.location.workspaceID) continue;
+            void loadModels().catch(() => {
+              if (!lifecycle.signal.aborted) console.warn("[codebuddy] Model registry refresh failed");
+            });
+          }
+        })().catch(() => {
+          if (!lifecycle.signal.aborted) console.warn("[codebuddy] Integration event subscription failed");
+        });
+
         await loadModels();
+
+        // 3. Session hooks: auth headers + endpoint rewrite + SSE normalization
+        const scope = { providerID: shared.PROVIDER_ID };
+
+        registrations.push(await ctx.session.hook(
+          "http.request",
+          async (event: SessionHttpRequest) => {
+            const url = new URL(event.request.url);
+            if (!url.pathname.includes("/chat/completions")) return;
+            const body = await event.request.clone().text();
+            if (!body) throw new Error("CodeBuddy request body is empty");
+            let parsed: Record<string, unknown>;
+            try {
+              parsed = JSON.parse(body) as Record<string, unknown>;
+            } catch {
+              throw new Error("CodeBuddy request body is not valid JSON");
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("CodeBuddy request body must be a JSON object");
+            }
+            const model = typeof parsed.model === "string" ? parsed.model : undefined;
+            if (!model) throw new Error("无法确定 CodeBuddy 模型，请在请求中指定 model");
+            const active = await resolveActiveCredential(ctx, shared, environment);
+            if (connectionKey(source.connection) !== connectionKey(active.connection)) {
+              throw new Error("CodeBuddy connection changed; retry after model discovery");
+            }
+            event.request.signal.throwIfAborted();
+            if (!active.token) throw new Error("缺少 CodeBuddy access token，请重新登录");
+            parsed.model = model;
+            parsed.stream = parsed.stream ?? true;
+            const headers = new Headers(event.request.headers);
+            for (const [key, value] of Object.entries(
+              shared.buildAuthHeaders(active.token, model, environment),
+            )) {
+              headers.set(key, value);
+            }
+            const target = `${environment.serverUrl}${shared.CONFIG.chatCompletionsPath}`;
+            event.request = new Request(target, {
+              method: event.request.method,
+              headers,
+              body: JSON.stringify(parsed),
+              signal: event.request.signal,
+              cache: event.request.cache,
+              credentials: event.request.credentials,
+              integrity: event.request.integrity,
+              keepalive: event.request.keepalive,
+              mode: event.request.mode,
+              redirect: "error",
+              referrer: event.request.referrer,
+              referrerPolicy: event.request.referrerPolicy,
+            });
+          },
+          scope,
+        ));
+
+        registrations.push(await ctx.session.hook(
+          "http.response",
+          async (event: SessionHttpResponse) => {
+            if (!event.response.ok || !event.request.url.includes("/chat/completions")) return;
+            event.response = shared.normalizeSseResponse(event.response);
+          },
+          scope,
+        ));
+
+        return cleanup;
       } catch (error) {
-        lifecycle.abort();
-        await eventTask;
-        await Promise.allSettled(registrations.reverse().map(r => r.dispose()));
+        await cleanup();
         throw error;
       }
-
-      // 3. Session hooks: auth headers + endpoint rewrite + SSE normalization
-      const scope = { providerID: shared.PROVIDER_ID };
-
-      registrations.push(await ctx.session.hook(
-        "http.request",
-        async (event: SessionHttpRequest) => {
-          const url = new URL(event.request.url);
-          if (!url.pathname.includes("/chat/completions")) return;
-          const body = await event.request.clone().text();
-          if (!body) throw new Error("CodeBuddy request body is empty");
-          let parsed: Record<string, unknown>;
-          try {
-            parsed = JSON.parse(body) as Record<string, unknown>;
-          } catch {
-            throw new Error("CodeBuddy request body is not valid JSON");
-          }
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            throw new Error("CodeBuddy request body must be a JSON object");
-          }
-          const model = typeof parsed.model === "string" ? parsed.model : undefined;
-          if (!model) throw new Error("无法确定 CodeBuddy 模型，请在请求中指定 model");
-          const active = await resolveActiveCredential(ctx, shared, environment);
-          if (connectionKey(source.connection) !== connectionKey(active.connection)) {
-            throw new Error("CodeBuddy connection changed; retry after model discovery");
-          }
-          event.request.signal.throwIfAborted();
-          if (!active.token) throw new Error("缺少 CodeBuddy access token，请重新登录");
-          parsed.model = model;
-          parsed.stream = parsed.stream ?? true;
-          const headers = new Headers(event.request.headers);
-          for (const [key, value] of Object.entries(
-            shared.buildAuthHeaders(active.token, model, environment),
-          )) {
-            headers.set(key, value);
-          }
-          const target = `${environment.serverUrl}${shared.CONFIG.chatCompletionsPath}`;
-          event.request = new Request(target, {
-            method: event.request.method,
-            headers,
-            body: JSON.stringify(parsed),
-            signal: event.request.signal,
-            cache: event.request.cache,
-            credentials: event.request.credentials,
-            integrity: event.request.integrity,
-            keepalive: event.request.keepalive,
-            mode: event.request.mode,
-            redirect: "error",
-            referrer: event.request.referrer,
-            referrerPolicy: event.request.referrerPolicy,
-          });
-        },
-        scope,
-      ));
-
-      registrations.push(await ctx.session.hook(
-        "http.response",
-        async (event: SessionHttpResponse) => {
-          if (!event.request.url.includes("/chat/completions")) return;
-          event.response = shared.normalizeSseResponse(event.response);
-        },
-        scope,
-      ));
-
-      return async () => {
-        lifecycle.abort();
-        await eventTask;
-        await modelRefresh?.catch(() => {});
-        for (const registration of registrations.reverse()) {
-          try { await registration.dispose(); }
-          catch { console.warn("[codebuddy] Plugin registration cleanup failed"); }
-        }
-      };
     },
   });
 }
