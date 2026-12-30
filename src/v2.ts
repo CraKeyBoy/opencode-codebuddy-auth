@@ -153,6 +153,21 @@ async function resolveActiveCredential(
   return { token: credential.access, connection };
 }
 
+function isProviderNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { _tag?: unknown; name?: unknown; status?: unknown; cause?: unknown };
+  if (record._tag === "ProviderNotFoundError" || record.name === "ProviderNotFoundError" || record.status === 404) {
+    return true;
+  }
+  return record.cause !== undefined && isProviderNotFound(record.cause);
+}
+
+function assertMatchingProviderBaseURL(configured: unknown, environment: CodeBuddyEnvironment) {
+  if (configured !== undefined && resolveTrustedEnvironment(configured).serverUrl !== environment.serverUrl) {
+    throw new Error("CodeBuddy provider baseURL must match plugins[].options.baseURL");
+  }
+}
+
 export function createV2Definition(shared: CodeBuddyShared) {
   const providerID = Provider.ID.make(shared.PROVIDER_ID);
 
@@ -179,6 +194,20 @@ export function createV2Definition(shared: CodeBuddyShared) {
         connection?: ConnectionInfo;
       } = { models: [] };
 
+      // OpenCode v2.7.0 runs the config provider transform after external plugin transforms,
+      // so editor.get() in provider.transform cannot see providers.codebuddy.settings.baseURL.
+      const assertProviderEnvironment = async () => {
+        if (typeof ctx.provider.get !== "function") return;
+        let current: Awaited<ReturnType<Context["provider"]["get"]>>;
+        try {
+          current = await ctx.provider.get({ providerID: shared.PROVIDER_ID });
+        } catch (error) {
+          if (isProviderNotFound(error)) return;
+          throw error;
+        }
+        assertMatchingProviderBaseURL(current?.data?.settings?.baseURL, environment);
+      };
+
       try {
         // 1. OAuth integration (IOA browser login + refresh)
         registrations.push(await ctx.integration.transform((editor: IntegrationEditor) => {
@@ -190,6 +219,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
               label: "IOA 登录 (浏览器)",
             },
             async authorize() {
+              await assertProviderEnvironment();
               const expiresAt = Date.now() + 10 * 60 * 1000;
               const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10 * 60 * 1000)]);
               const authState = await shared.requestAuthState(environment, signal);
@@ -251,6 +281,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
               let active: Awaited<ReturnType<typeof resolveActiveCredential>> = {};
               let remote: RemoteModelLike[] = [];
               try {
+                await assertProviderEnvironment();
                 active = await resolveActiveCredential(ctx, shared, environment);
                 if (active.token) remote = await shared.fetchRemoteModels(
                   active.token, environment,
@@ -264,7 +295,10 @@ export function createV2Definition(shared: CodeBuddyShared) {
                 }
                 active = {};
                 remote = [];
-                console.warn("[codebuddy] Model discovery unavailable; check authentication and configuration");
+                const detail = error instanceof Error && error.message.includes("baseURL")
+                  ? error.message
+                  : "check authentication and configuration";
+                console.warn(`[codebuddy] Model discovery unavailable; ${detail}`);
               }
               if (lifecycle.signal.aborted) return;
               const current = await ctx.integration.connection.active(shared.PROVIDER_ID);
@@ -293,10 +327,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
 
         registrations.push(await ctx.provider.transform((editor) => {
           const existing = editor.get(shared.PROVIDER_ID);
-          const configured = existing?.provider.settings?.baseURL;
-          if (configured !== undefined && resolveTrustedEnvironment(configured).serverUrl !== environment.serverUrl) {
-            throw new Error("CodeBuddy provider baseURL must match plugins[].options.baseURL");
-          }
+          assertMatchingProviderBaseURL(existing?.provider.settings?.baseURL, environment);
           // Replace the source definition atomically, including its credential connection.
           // OpenCode applies explicit model overlays later in its model registry.
           editor.add({
@@ -315,11 +346,23 @@ export function createV2Definition(shared: CodeBuddyShared) {
 
         eventTask = (async () => {
           for await (const event of ctx.event.subscribe({ signal: lifecycle.signal })) {
-            if (!["integration.updated", "credential.updated", "credential.switched"].includes(event.type)) continue;
             if (event.location && event.location.directory !== ctx.location.directory) continue;
             // LocationPublicRef in older SDKs does not always expose a workspace ID.
             if (event.location && "workspaceID" in event.location && "workspaceID" in ctx.location &&
                 event.location.workspaceID !== ctx.location.workspaceID) continue;
+            if (event.type === "provider.updated") {
+              void assertProviderEnvironment().catch((error) => {
+                if (lifecycle.signal.aborted) return;
+                console.warn(`[codebuddy] ${error instanceof Error ? error.message : "Provider environment mismatch"}`);
+                if (source.models.length > 0 || source.connection) {
+                  source.models = [];
+                  source.connection = undefined;
+                  void ctx.provider.reload().catch(() => {});
+                }
+              });
+              continue;
+            }
+            if (!["integration.updated", "credential.updated", "credential.switched"].includes(event.type)) continue;
             void loadModels().catch(() => {
               if (!lifecycle.signal.aborted) console.warn("[codebuddy] Model registry refresh failed");
             });
@@ -351,6 +394,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
             }
             const model = typeof parsed.model === "string" ? parsed.model : undefined;
             if (!model) throw new Error("无法确定 CodeBuddy 模型，请在请求中指定 model");
+            await assertProviderEnvironment();
             const active = await resolveActiveCredential(ctx, shared, environment);
             if (connectionKey(source.connection) !== connectionKey(active.connection)) {
               throw new Error("CodeBuddy connection changed; retry after model discovery");
@@ -360,6 +404,11 @@ export function createV2Definition(shared: CodeBuddyShared) {
             parsed.model = model;
             parsed.stream = parsed.stream ?? true;
             const headers = new Headers(event.request.headers);
+            // Re-serializing the JSON body or rewriting the URL invalidates framing headers.
+            headers.delete("content-length");
+            headers.delete("content-encoding");
+            headers.delete("transfer-encoding");
+            headers.delete("host");
             for (const [key, value] of Object.entries(
               shared.buildAuthHeaders(active.token, model, environment),
             )) {

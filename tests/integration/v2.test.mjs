@@ -24,6 +24,10 @@ function fixture(initial) {
   const state = {
     credential: initial && credential(initial.id),
     fetch: async token => [{ id: token, name: token, supportsToolCall: true }],
+    providerInfo: undefined,
+    providerError: undefined,
+    authStarts: 0,
+    reloads: 0,
   };
   const editor = { get: () => record, add: next => { record = { provider: next.info, models: next.models, sourceConnection: next.sourceConnection }; } };
   const registration = () => ({ dispose: async () => { disposed++; } });
@@ -34,8 +38,13 @@ function fixture(initial) {
       transform: async fn => { fn({ method: { update: r => { oauth = r; } } }); return registration(); }
     },
     provider: {
+      get: async () => {
+        if (state.providerError) throw state.providerError;
+        if (state.providerInfo !== undefined) return { location: ctx.location, data: state.providerInfo };
+        return record ? { location: ctx.location, data: record.provider } : Promise.reject({ _tag: "ProviderNotFoundError" });
+      },
       transform: async fn => { transform = fn; fn(editor); return registration(); },
-      reload: async () => transform(editor)
+      reload: async () => { state.reloads++; transform(editor); }
     },
     event: {
       async *subscribe({ signal }) {
@@ -61,13 +70,13 @@ function fixture(initial) {
     fetchRemoteModels: async (...args) => { calls++; return state.fetch(...args); },
     buildAuthHeaders: token => ({ "x-fixture-credential": token }),
     normalizeSseResponse: response => response,
-    requestAuthState: async () => ({ state: "fixture-state", url: "https://example.invalid/login" }),
+    requestAuthState: async () => { state.authStarts++; return { state: "fixture-state", url: "https://example.invalid/login" }; },
     pollForToken: async () => ({ accessToken: "fixture-new", refreshToken: "fixture-refresh", expiresIn: 3600, refreshExpiresIn: 7200 }),
     refreshAccessToken: (...args) => state.refresh(...args),
     readV1AuthToken: () => { throw new Error("must not use V1 credential"); },
     resolveModel: () => { throw new Error("must not override selected model"); }
   };
-  const emit = () => { queue.push({ type: "credential.switched", location: ctx.location }); pending?.(); };
+  const emit = (type = "credential.switched") => { queue.push({ type, location: ctx.location }); pending?.(); };
   return {
     state, hooks, setup: () => createV2Definition(shared).setup(ctx),
     record: () => record, oauth: () => oauth, calls: () => calls, disposed: () => disposed, emit,
@@ -202,4 +211,66 @@ test("V2 teardown does not abort an already submitted token rotation", async () 
   assert.equal(capturedSignal.aborted, false);
   release();
   assert.equal((await operation).refresh, "rotated");
+});
+
+test("V2 detects mismatched provider baseURL via provider.get even when transform sees undefined", async () => {
+  const h = fixture(connection("a"));
+  h.state.providerInfo = {
+    id: "codebuddy",
+    settings: { baseURL: "https://www.codebuddy.ai/v2" },
+  };
+  const cleanup = await h.setup();
+  try {
+    assert.equal(h.calls(), 0);
+    assert.deepEqual(h.record().models, []);
+    await assert.rejects(h.oauth().authorize({}), /baseURL must match/);
+    assert.equal(h.state.authStarts, 0);
+    await assert.rejects(h.hooks["http.request"](request()), /baseURL must match/);
+  } finally { await cleanup(); }
+});
+
+test("V2 provider.updated clears inventory once when provider baseURL drifts", async () => {
+  const h = fixture(connection("a"));
+  const cleanup = await h.setup();
+  try {
+    assert.equal(h.record().models.length, 1);
+    const reloadsBefore = h.state.reloads;
+    h.state.providerInfo = {
+      id: "codebuddy",
+      settings: { baseURL: "https://www.codebuddy.ai/v2" },
+    };
+    h.emit("provider.updated");
+    await until(() => h.record().models.length === 0 && !h.record().sourceConnection);
+    const reloadsAfterFirst = h.state.reloads;
+    assert.equal(reloadsAfterFirst, reloadsBefore + 1);
+    h.emit("provider.updated");
+    await delay(20);
+    assert.equal(h.state.reloads, reloadsAfterFirst);
+  } finally { await cleanup(); }
+});
+
+test("V2 http.request strips stale framing headers when rewriting JSON body", async () => {
+  const h = fixture(connection("a"));
+  const cleanup = await h.setup();
+  try {
+    const rawBody = JSON.stringify({ model: "selected" });
+    const event = {
+      request: new Request(origin + "/v2/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(rawBody.length),
+          "host": "stale.invalid",
+          "transfer-encoding": "chunked",
+        },
+        body: rawBody,
+      }),
+    };
+    await h.hooks["http.request"](event);
+    assert.equal(event.request.headers.get("content-length"), null);
+    assert.equal(event.request.headers.get("content-encoding"), null);
+    assert.equal(event.request.headers.get("transfer-encoding"), null);
+    assert.equal(event.request.headers.get("host"), null);
+    assert.deepEqual(await event.request.json(), { model: "selected", stream: true });
+  } finally { await cleanup(); }
 });
