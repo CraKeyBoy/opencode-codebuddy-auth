@@ -24,6 +24,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: npm run build
+      - run: npm run test:integration
       - run: npm pack --dry-run --ignore-scripts
 
   latest-v2:
@@ -37,4 +38,5 @@ jobs:
       - run: npm install --ignore-scripts --no-save --package-lock=false @opencode/plugin@2.7.0 @opentui/core@0.9.18 @opentui/solid@0.9.18 solid-js@1.9.17
       - run: npm test
       - run: npm run build
+      - run: npm run test:integration
       - run: npm pack --dry-run --ignore-scripts

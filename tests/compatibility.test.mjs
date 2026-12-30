@@ -74,5 +74,6 @@ test("catalog fallback retains only the same connection on transient errors", as
   assert.equal(canKeepCatalog(new TypeError("network"), "a", "b"), false);
   assert.equal(canKeepCatalog(new TypeError("network"), undefined, undefined), false);
   assert.equal(canKeepCatalog(new SyntaxError("invalid JSON"), "a", "a"), false);
-  assert.equal(canKeepCatalog(new DOMException("timeout", "TimeoutError"), "a", "a"), true);
+  assert.equal(canKeepCatalog(new DOMException("timeout", "TimeoutError"), "a", "a"), false);
+  assert.equal(canKeepCatalog(new TypeError("invalid metadata"), "a", "a"), false);
 });

@@ -38,6 +38,5 @@ export class CatalogError extends Error {
 
 export function canKeepCatalog(error: unknown, previousKey: string | undefined, activeKey: string | undefined): boolean {
   return !!activeKey && activeKey === previousKey &&
-    (error instanceof CatalogError ? error.retryable :
-      error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError"));
+    (error instanceof CatalogError && error.retryable);
 }

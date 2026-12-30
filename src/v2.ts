@@ -182,7 +182,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
           },
           async authorize() {
             const expiresAt = Date.now() + 10 * 60 * 1000;
-            const signal = AbortSignal.timeout(10 * 60 * 1000);
+            const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10 * 60 * 1000)]);
             const authState = await shared.requestAuthState(environment, signal);
             return {
               url: authState.url,
@@ -212,10 +212,11 @@ export function createV2Definition(shared: CodeBuddyShared) {
           },
           async refresh(credential: Credential.OAuth) {
             assertCredentialOrigin(credential.metadata, environment);
+            if (!credential.refresh) throw new Error("CodeBuddy credential cannot be refreshed; sign in again");
             const refreshed = await shared.refreshAccessToken(
               credential.refresh,
               environment,
-              AbortSignal.timeout(15_000),
+              AbortSignal.any([lifecycle.signal, AbortSignal.timeout(15_000)]),
             );
             if (!refreshed?.accessToken) {
               throw new Error("Token 刷新失败，请重新登录");
@@ -272,8 +273,18 @@ export function createV2Definition(shared: CodeBuddyShared) {
               refreshPending = true;
               continue;
             }
+            // Prepare the complete snapshot before changing its account association.
+            // A malformed remote model must not bind the previous inventory to a new account.
+            let models: V2Model[];
+            try {
+              models = remote.map(m => toV2Model(m, shared));
+            } catch {
+              models = [];
+              active = {};
+              console.warn("[codebuddy] Invalid model metadata; clearing inventory");
+            }
+            source.models = models;
             source.connection = active.connection;
-            source.models = remote.map(m => toV2Model(m, shared));
             await ctx.provider.reload();
           } while (refreshPending && !lifecycle.signal.aborted);
         })().finally(() => { modelRefresh = undefined; });
@@ -317,7 +328,14 @@ export function createV2Definition(shared: CodeBuddyShared) {
         if (!lifecycle.signal.aborted) console.warn("[codebuddy] Integration event subscription failed");
       });
 
-      await loadModels();
+      try {
+        await loadModels();
+      } catch (error) {
+        lifecycle.abort();
+        await eventTask;
+        await Promise.allSettled(registrations.reverse().map(r => r.dispose()));
+        throw error;
+      }
 
       // 3. Session hooks: auth headers + endpoint rewrite + SSE normalization
       const scope = { providerID: shared.PROVIDER_ID };

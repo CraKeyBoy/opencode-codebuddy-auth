@@ -314,7 +314,13 @@ async function fetchRemoteModels(
     "X-Product": CONFIG.product,
     "User-Agent": `${CONFIG.ideName}/${CONFIG.ideVersion} CodeBuddy/${CONFIG.appVersion}`,
   };
-  const resp = await fetch(`${environment.serverUrl}/v3/config`, { headers, signal, redirect: "error" });
+  let resp: Response;
+  try {
+    resp = await fetch(`${environment.serverUrl}/v3/config`, { headers, signal, redirect: "error" });
+  } catch (error) {
+    if (signal?.aborted && signal.reason?.name !== "TimeoutError") throw error;
+    throw new CatalogError("Model discovery transport failed", true);
+  }
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
     throw new CatalogError(`Model discovery failed: HTTP ${resp.status}`, resp.status === 429 || resp.status >= 500);
