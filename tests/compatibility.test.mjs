@@ -52,3 +52,27 @@ test("non-SSE responses are passed through", () => {
   const response = new Response("failure", { status: 429, headers: { "retry-after": "5" } });
   assert.equal(normalizeSseResponse(response), response);
 });
+
+test("environment restricts credentials to exact trusted HTTPS origins", async () => {
+  const { resolveTrustedEnvironment, assertCredentialOrigin, connectionKey } = await import("../src/environment.ts");
+  const cn = resolveTrustedEnvironment();
+  const intl = resolveTrustedEnvironment("https://www.codebuddy.ai/v2");
+  assert.equal(cn.domain, "www.codebuddy.cn");
+  assert.equal(intl.domain, "www.codebuddy.ai");
+  for (const url of ["http://copilot.tencent.com", "https://copilot.tencent.com.evil.example", "https://www.codebuddy.ai:1234", "https://user@www.codebuddy.ai", "https://www.codebuddy.ai/unexpected", "https://www.codebuddy.ai?x=1"]) {
+    assert.throws(() => resolveTrustedEnvironment(url));
+  }
+  assert.throws(() => assertCredentialOrigin(undefined, cn));
+  assert.throws(() => assertCredentialOrigin({ codebuddyOrigin: cn.serverUrl }, intl));
+  assert.doesNotThrow(() => assertCredentialOrigin({ codebuddyOrigin: cn.serverUrl }, cn));
+  assert.notEqual(connectionKey({ type: "env", name: "a" }), connectionKey({ type: "credential", id: "a" }));
+});
+test("catalog fallback retains only the same connection on transient errors", async () => {
+  const { CatalogError, canKeepCatalog } = await import("../src/environment.ts");
+  assert.equal(canKeepCatalog(new CatalogError("503", true), "a", "a"), true);
+  assert.equal(canKeepCatalog(new CatalogError("403", false), "a", "a"), false);
+  assert.equal(canKeepCatalog(new TypeError("network"), "a", "b"), false);
+  assert.equal(canKeepCatalog(new TypeError("network"), undefined, undefined), false);
+  assert.equal(canKeepCatalog(new SyntaxError("invalid JSON"), "a", "a"), false);
+  assert.equal(canKeepCatalog(new DOMException("timeout", "TimeoutError"), "a", "a"), true);
+});

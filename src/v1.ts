@@ -6,6 +6,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { normalizeSseResponse } from "./sse.js";
+import { resolveTrustedEnvironment, CatalogError } from "./environment.js";
 
 const PROVIDER_ID = "codebuddy";
 
@@ -313,11 +314,16 @@ async function fetchRemoteModels(
     "X-Product": CONFIG.product,
     "User-Agent": `${CONFIG.ideName}/${CONFIG.ideVersion} CodeBuddy/${CONFIG.appVersion}`,
   };
-  const resp = await fetch(`${environment.serverUrl}/v3/config`, { headers, signal });
-  if (!resp.ok) return [];
+  const resp = await fetch(`${environment.serverUrl}/v3/config`, { headers, signal, redirect: "error" });
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    throw new CatalogError(`Model discovery failed: HTTP ${resp.status}`, resp.status === 429 || resp.status >= 500);
+  }
   const body = (await resp.json()) as RemoteConfigResponse;
-  if (body.code !== 0 || !body.data) return [];
-  const allModels = body.data.models || [];
+  if (body.code !== 0 || !body.data || !Array.isArray(body.data.models) || !Array.isArray(body.data.agents)) {
+    throw new CatalogError("Invalid model discovery response", false);
+  }
+  const allModels = body.data.models.filter(m => m && typeof m.id === "string" && typeof m.name === "string");
   const modelMap = new Map(allModels.map((m) => [m.id, m]));
   const promotionBadges = new Map<string, RemoteModelBadge>();
   const promotionHovers = new Map<string, RemoteModelHover>();
@@ -355,7 +361,7 @@ async function fetchRemoteModels(
   }
   const craftAgent = (body.data.agents || []).find((a) => a.name === CONFIG.agentIntent);
   const craftIds = craftAgent?.models || [];
-  if (craftIds.length === 0) return [DEFAULT_MODEL];
+  if (!Array.isArray(craftIds) || craftIds.length === 0) return [];
   return craftIds
     .map((id) => {
       const model = modelMap.get(id);
@@ -580,6 +586,7 @@ async function refreshAccessToken(
           Authorization: `Bearer ${refreshToken}`,
         },
         signal,
+        redirect: "error",
       },
     );
     if (!response.ok) return null;
@@ -613,15 +620,9 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
       const opts = (provider.options || {}) as Record<string, unknown>;
       provider.options = opts;
       const configuredBase = typeof opts.baseURL === "string" ? opts.baseURL : undefined;
-      if (configuredBase) {
-        try {
-          const u = new URL(configuredBase);
-          resolvedServerUrl = `${u.protocol}//${u.host}`;
-          if (resolvedServerUrl.includes("codebuddy.ai")) {
-            resolvedDomain = "www.codebuddy.ai";
-          }
-        } catch {}
-      }
+      const environment = resolveTrustedEnvironment(configuredBase);
+      resolvedServerUrl = environment.serverUrl;
+      resolvedDomain = environment.domain;
       if (!provider.models) {
         provider.models = {};
       }

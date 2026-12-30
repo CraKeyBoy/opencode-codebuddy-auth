@@ -3,6 +3,7 @@ import type { Context } from "@opencode/plugin/promise/plugin";
 import type { IntegrationEditor, IntegrationMethodRegistration } from "@opencode/plugin/promise/integration";
 import type { SessionHttpRequest, SessionHttpResponse } from "@opencode/plugin/promise/session";
 import { modelLimits, reasoningPolicy, samplingDefaults } from "./model-policy.js";
+import { resolveTrustedEnvironment, assertCredentialOrigin, connectionKey, canKeepCatalog } from "./environment.js";
 
 export interface RemoteModelLike {
   id: string;
@@ -69,7 +70,6 @@ export interface CodeBuddyShared {
     signal?: AbortSignal,
   ): Promise<RemoteModelLike[]>;
   formatCredits(credits?: string | null): string | undefined;
-  readV1AuthToken(): string | undefined;
 }
 
 interface CodeBuddyEnvironment {
@@ -80,18 +80,6 @@ interface CodeBuddyEnvironment {
 type ConnectionInfo = NonNullable<
   Awaited<ReturnType<Context["integration"]["connection"]["active"]>>
 >;
-
-const FALLBACK_MODEL: RemoteModelLike = {
-  id: "auto",
-  name: "Auto",
-  maxInputTokens: 168000,
-  maxOutputTokens: 32000,
-  supportsToolCall: true,
-  supportsImages: true,
-  supportsReasoning: true,
-  onlyReasoning: true,
-  reasoning: { effort: "high", summary: "auto" },
-};
 
 type V2Model = Omit<
   ReturnType<typeof Model.Info.default>,
@@ -156,40 +144,16 @@ function toV2Model(m: RemoteModelLike, shared: CodeBuddyShared): V2Model {
 async function resolveActiveCredential(
   ctx: Context,
   shared: CodeBuddyShared,
-): Promise<{ token?: string; connection?: ConnectionInfo; legacy?: boolean }> {
-  try {
-    const connection = await ctx.integration.connection.active(shared.PROVIDER_ID);
-    if (connection) {
-      const credential = await ctx.integration.connection.resolve(connection);
-      if (credential) {
-        if (credential.type === "oauth" && credential.access) {
-          return { token: credential.access, connection };
-        }
-        if (credential.type === "key") return { token: credential.key, connection };
-      }
-    }
-  } catch {}
-  const token = shared.readV1AuthToken();
-  return token ? { token, legacy: true } : {};
-}
-
-function resolveEnvironment(options: Record<string, unknown>): CodeBuddyEnvironment {
-  const configured = typeof options.baseURL === "string" ? options.baseURL : undefined;
-  if (!configured) {
-    return { serverUrl: "https://copilot.tencent.com", domain: "www.codebuddy.cn" };
+  environment: CodeBuddyEnvironment,
+): Promise<{ token?: string; connection?: ConnectionInfo }> {
+  const connection = await ctx.integration.connection.active(shared.PROVIDER_ID);
+  if (!connection) return {};
+  const credential = await ctx.integration.connection.resolve(connection);
+  if (!credential || credential.type !== "oauth" || !credential.access) {
+    throw new Error("CodeBuddy requires an active OAuth connection");
   }
-  try {
-    const url = new URL(configured);
-    const serverUrl = `${url.protocol}//${url.host}`;
-    return {
-      serverUrl,
-      domain: serverUrl.includes("codebuddy.ai")
-        ? "www.codebuddy.ai"
-        : "www.codebuddy.cn",
-    };
-  } catch {
-    return { serverUrl: "https://copilot.tencent.com", domain: "www.codebuddy.cn" };
-  }
+  assertCredentialOrigin(credential.metadata, environment);
+  return { token: credential.access, connection };
 }
 
 export function createV2Definition(shared: CodeBuddyShared) {
@@ -198,17 +162,14 @@ export function createV2Definition(shared: CodeBuddyShared) {
   return Plugin.define({
     id: "codebuddy-auth",
     async setup(ctx) {
-      let environment = resolveEnvironment(ctx.options as Record<string, unknown>);
+      const environment = resolveTrustedEnvironment((ctx.options as Record<string, unknown>)?.baseURL);
+      const lifecycle = new AbortController();
       const registrations: Array<{ dispose(): Promise<void> }> = [];
 
       const source: {
         models: V2Model[];
         connection?: ConnectionInfo;
-        legacy: boolean;
-      } = {
-        models: [],
-        legacy: !!shared.readV1AuthToken(),
-      };
+      } = { models: [] };
 
       // 1. OAuth integration (IOA browser login + refresh)
       registrations.push(await ctx.integration.transform((editor: IntegrationEditor) => {
@@ -244,11 +205,13 @@ export function createV2Definition(shared: CodeBuddyShared) {
                   expires: tokenData.expiresIn
                     ? Date.now() + tokenData.expiresIn * 1000
                     : Date.now() + 24 * 60 * 60 * 1000,
+                  metadata: { codebuddyOrigin: environment.serverUrl },
                 } satisfies Credential.OAuth;
               })(),
             };
           },
           async refresh(credential: Credential.OAuth) {
+            assertCredentialOrigin(credential.metadata, environment);
             const refreshed = await shared.refreshAccessToken(
               credential.refresh,
               environment,
@@ -265,6 +228,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
               expires: refreshed.expiresIn
                 ? Date.now() + refreshed.expiresIn * 1000
                 : Date.now() + 24 * 60 * 60 * 1000,
+              metadata: credential.metadata,
             } satisfies Credential.OAuth;
           },
         };
@@ -274,7 +238,8 @@ export function createV2Definition(shared: CodeBuddyShared) {
       // 2. Provider + dynamic models via /v3/config
       let modelRefresh: Promise<void> | undefined;
       let refreshPending = false;
-      const loadModels = () => {
+      const loadModels = (): Promise<void> => {
+        if (lifecycle.signal.aborted) return Promise.resolve();
         if (modelRefresh) {
           refreshPending = true;
           return modelRefresh;
@@ -282,73 +247,72 @@ export function createV2Definition(shared: CodeBuddyShared) {
         modelRefresh = (async () => {
           do {
             refreshPending = false;
+            let active: Awaited<ReturnType<typeof resolveActiveCredential>> = {};
             let remote: RemoteModelLike[] = [];
             try {
-              const active = await resolveActiveCredential(ctx, shared);
-              source.connection = active.connection;
-              source.legacy = active.legacy === true;
-              if (active.token) {
-                remote = await shared.fetchRemoteModels(
-                  active.token,
-                  environment,
-                  AbortSignal.timeout(5_000),
-                );
+              active = await resolveActiveCredential(ctx, shared, environment);
+              if (active.token) remote = await shared.fetchRemoteModels(
+                active.token, environment,
+                AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5_000)]),
+              );
+            } catch (error) {
+              if (lifecycle.signal.aborted) return;
+              if (canKeepCatalog(error, connectionKey(source.connection), connectionKey(active.connection))) {
+                console.warn("[codebuddy] Model discovery temporarily unavailable; retaining current inventory");
+                continue;
               }
-            } catch {
-              if (source.models.length > 0) continue;
+              active = {};
+              remote = [];
+              console.warn("[codebuddy] Model discovery unavailable; check authentication and configuration");
             }
-            if (remote.length === 0) remote = [FALLBACK_MODEL];
-            source.models = remote.map((m) => toV2Model(m, shared));
+            if (lifecycle.signal.aborted) return;
+            const current = await ctx.integration.connection.active(shared.PROVIDER_ID);
+            if (lifecycle.signal.aborted) return;
+            if (active.connection && connectionKey(active.connection) !== connectionKey(current)) {
+              refreshPending = true;
+              continue;
+            }
+            source.connection = active.connection;
+            source.models = remote.map(m => toV2Model(m, shared));
             await ctx.provider.reload();
-          } while (refreshPending);
-        })().finally(() => {
-          modelRefresh = undefined;
-        });
+          } while (refreshPending && !lifecycle.signal.aborted);
+        })().finally(() => { modelRefresh = undefined; });
         return modelRefresh;
       };
 
       registrations.push(await ctx.provider.transform((editor) => {
         const existing = editor.get(shared.PROVIDER_ID);
-        if (existing) {
-          const configuredBaseURL = existing.provider.settings?.baseURL;
-          if (typeof configuredBaseURL === "string") {
-            environment = resolveEnvironment({ baseURL: configuredBaseURL });
-          }
-          editor.update(shared.PROVIDER_ID, (provider) => {
-            provider.name ||= "CodeBuddy";
-            if (!source.legacy) {
-              provider.integrationID = Integration.ID.make(shared.PROVIDER_ID);
-            }
-          });
-          editor.models.set(shared.PROVIDER_ID, source.models);
-          return;
+        const configured = existing?.provider.settings?.baseURL;
+        if (configured !== undefined && resolveTrustedEnvironment(configured).serverUrl !== environment.serverUrl) {
+          throw new Error("CodeBuddy provider baseURL must match plugins[].options.baseURL");
         }
-
+        // Replace the source definition atomically, including its credential connection.
+        // OpenCode applies explicit model overlays later in its model registry.
         editor.add({
           info: {
-            ...Provider.Info.empty(providerID),
-            name: "CodeBuddy",
-            activation: "enabled",
-            ...(source.legacy
-              ? {}
-              : { integrationID: Integration.ID.make(shared.PROVIDER_ID) }),
-            package: "@opencode/ai/providers/openai-compatible",
-            settings: { baseURL: `${environment.serverUrl}/v2` },
+            ...(existing?.provider ?? Provider.Info.empty(providerID)),
+            name: existing?.provider.name || "CodeBuddy",
+            activation: existing?.provider.activation ?? "auto",
+            integrationID: Integration.ID.make(shared.PROVIDER_ID),
+            package: existing?.provider.package || "@opencode/ai/providers/openai-compatible",
+            settings: { ...existing?.provider.settings, baseURL: `${environment.serverUrl}/v2` },
           },
           models: source.models,
           ...(source.connection ? { sourceConnection: source.connection } : {}),
         });
       }));
 
-      const eventController = new AbortController();
       const eventTask = (async () => {
-        for await (const event of ctx.event.subscribe({ signal: eventController.signal })) {
-          if (event.type !== "integration.updated") continue;
-          if (event.location && event.location.directory !== ctx.location.directory) continue;
-          void loadModels().catch(() => {});
+        for await (const event of ctx.event.subscribe({ signal: lifecycle.signal })) {
+          if (!["integration.updated", "credential.updated", "credential.switched"].includes(event.type)) continue;
+          if (event.location && (event.location.directory !== ctx.location.directory ||
+              event.location.workspaceID !== ctx.location.workspaceID)) continue;
+          void loadModels().catch(() => {
+            if (!lifecycle.signal.aborted) console.warn("[codebuddy] Model registry refresh failed");
+          });
         }
       })().catch(() => {
-        // The subscription normally ends by throwing when plugin cleanup aborts it.
+        if (!lifecycle.signal.aborted) console.warn("[codebuddy] Integration event subscription failed");
       });
 
       await loadModels();
@@ -369,9 +333,16 @@ export function createV2Definition(shared: CodeBuddyShared) {
           } catch {
             throw new Error("CodeBuddy request body is not valid JSON");
           }
-          const model = shared.resolveModel(parsed.model as string | undefined);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("CodeBuddy request body must be a JSON object");
+          }
+          const model = typeof parsed.model === "string" ? parsed.model : undefined;
           if (!model) throw new Error("无法确定 CodeBuddy 模型，请在请求中指定 model");
-          const active = await resolveActiveCredential(ctx, shared);
+          const active = await resolveActiveCredential(ctx, shared, environment);
+          if (connectionKey(source.connection) !== connectionKey(active.connection)) {
+            throw new Error("CodeBuddy connection changed; retry after model discovery");
+          }
+          event.request.signal.throwIfAborted();
           if (!active.token) throw new Error("缺少 CodeBuddy access token，请重新登录");
           parsed.model = model;
           parsed.stream = parsed.stream ?? true;
@@ -392,7 +363,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
             integrity: event.request.integrity,
             keepalive: event.request.keepalive,
             mode: event.request.mode,
-            redirect: event.request.redirect,
+            redirect: "error",
             referrer: event.request.referrer,
             referrerPolicy: event.request.referrerPolicy,
           });
@@ -410,9 +381,13 @@ export function createV2Definition(shared: CodeBuddyShared) {
       ));
 
       return async () => {
-        eventController.abort();
+        lifecycle.abort();
         await eventTask;
-        await Promise.all(registrations.reverse().map((registration) => registration.dispose()));
+        await modelRefresh?.catch(() => {});
+        for (const registration of registrations.reverse()) {
+          try { await registration.dispose(); }
+          catch { console.warn("[codebuddy] Plugin registration cleanup failed"); }
+        }
       };
     },
   });

@@ -98,7 +98,7 @@ CodeBuddy 模型以 `codebuddy/` 开头，例如：
 opencode run --model codebuddy/auto '只回答 OK'
 ```
 
-模型由 CodeBuddy `/v3/config` 动态返回。登录前或模型发现失败时，插件只提供 `codebuddy/auto` 作为兜底模型。
+模型由 CodeBuddy `/v3/config` 动态返回。登录前不发布未确认的模型；仅同一认证连接的临时网络错误可保留有效目录。
 
 模型名保留 CodeBuddy credits 后缀，例如 `Hy3 (Free)`、`Hy4 preview (x0.29)`。
 
@@ -159,7 +159,7 @@ opencode run --model codebuddy/hy3 \
 | TUI 配置 | `tui.json` + `plugin` | 全局 `cli.json` + `plugins` |
 | 凭证存储 | `auth.json` | OpenCode V2 integration storage |
 
-首次迁移时建议重新执行 V2 登录。插件会尝试读取现有 V1 access token 以帮助模型发现，但 V2 的自动刷新和账号切换依赖 V2 integration 凭证。
+V2 不再读取 V1 access token。旧版 OAuth 凭据未记录服务环境，需重新授权一次；新凭据与可信 HTTPS 服务 origin 绑定。国际版必须在 plugins[].options.baseURL 中配置，手动 provider baseURL 必须一致。V2 不再通过 CODEBUDDY_DEFAULT_MODEL 强制覆盖模型。
 
 ## 排查
 
@@ -182,7 +182,7 @@ opencode models
 
 ### 动态模型加载失败
 
-配置或插件更新后先完全退出并重启 OpenCode。如果只有 `codebuddy/auto`：
+配置或插件更新后先完全退出并重启 OpenCode。如果模型目录为空：
 
 1. 运行 `opencode auth list` 确认 CodeBuddy 已登录。
 2. 重新运行 `opencode auth login codebuddy`。
