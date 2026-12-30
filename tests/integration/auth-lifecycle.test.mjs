@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resolveTrustedEnvironment } from "../src/environment.ts";
-import { parseTokenGrant, grantState, requestTokenRefresh, createRefreshSingleFlight, RefreshError } from "../src/auth-lifecycle.ts";
+import { resolveTrustedEnvironment } from "../../dist/environment.js";
+import { parseTokenGrant, grantState, requestTokenRefresh, createRefreshSingleFlight, RefreshError } from "../../dist/auth-lifecycle.js";
 
 const cn = resolveTrustedEnvironment();
 const intl = resolveTrustedEnvironment("https://www.codebuddy.ai");

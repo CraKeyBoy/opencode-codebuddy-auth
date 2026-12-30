@@ -83,7 +83,9 @@ export function grantState(
 
 export function authHeaders(environment: CodeBuddyEnvironment): Record<string, string> {
   const trusted = resolveTrustedEnvironment(environment.serverUrl);
-  if (trusted.domain !== environment.domain) throw new Error("CodeBuddy environment/domain mismatch");
+  if (trusted.serverUrl !== environment.serverUrl || trusted.domain !== environment.domain) {
+    throw new Error("CodeBuddy environment/domain mismatch");
+  }
   return { "X-Domain": trusted.domain };
 }
 

@@ -678,7 +678,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
               throw new Error("缺少 access token，请重新登录");
             }
 
-            let accessToken = currentAuth.access;
+            const accessToken = currentAuth.access;
             const body = init?.body;
             if (!body) {
               return new Response(
