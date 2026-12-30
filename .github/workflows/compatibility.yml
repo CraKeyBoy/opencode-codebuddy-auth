@@ -1,0 +1,27 @@
+name: Compatibility checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - feat/v2-cli-compatibility
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run build
+      - run: npm pack --dry-run --ignore-scripts
