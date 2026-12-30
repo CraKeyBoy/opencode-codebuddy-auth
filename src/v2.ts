@@ -3,6 +3,7 @@ import type { Context } from "@opencode/plugin/promise/plugin";
 import type { IntegrationEditor, IntegrationMethodRegistration } from "@opencode/plugin/promise/integration";
 import type { SessionHttpRequest, SessionHttpResponse } from "@opencode/plugin/promise/session";
 import { modelLimits, reasoningPolicy, samplingDefaults } from "./model-policy.js";
+import { grantState, type TokenGrant } from "./auth-lifecycle.js";
 import { resolveTrustedEnvironment, assertCredentialOrigin, connectionKey, canKeepCatalog } from "./environment.js";
 
 export interface RemoteModelLike {
@@ -48,11 +49,7 @@ export interface CodeBuddyShared {
     refreshToken: string,
     environment?: CodeBuddyEnvironment,
     signal?: AbortSignal,
-  ): Promise<{
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn?: number;
-  } | null | undefined>;
+  ): Promise<TokenGrant | null | undefined>;
   requestAuthState(
     environment?: CodeBuddyEnvironment,
     signal?: AbortSignal,
@@ -62,7 +59,7 @@ export interface CodeBuddyShared {
     expiresAt: number,
     signal?: AbortSignal,
     environment?: CodeBuddyEnvironment,
-  ): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number } | null | undefined>;
+  ): Promise<TokenGrant | null | undefined>;
   normalizeSseResponse(response: Response): Response;
   fetchRemoteModels(
     accessToken: string,
@@ -212,12 +209,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
                   return {
                     type: "oauth" as const,
                     methodID: Integration.MethodID.make("ioa"),
-                    access: tokenData.accessToken,
-                    refresh: tokenData.refreshToken || "",
-                    expires: tokenData.expiresIn
-                      ? Date.now() + tokenData.expiresIn * 1000
-                      : Date.now() + 24 * 60 * 60 * 1000,
-                    metadata: { codebuddyOrigin: environment.serverUrl },
+                    ...grantState(tokenData, environment),
                   } satisfies Credential.OAuth;
                 })(),
               };
@@ -228,7 +220,9 @@ export function createV2Definition(shared: CodeBuddyShared) {
               const refreshed = await shared.refreshAccessToken(
                 credential.refresh,
                 environment,
-                AbortSignal.any([lifecycle.signal, AbortSignal.timeout(15_000)]),
+                // Do not cancel a rotating grant on plugin teardown. V2.7 owns
+                // the durable refresh lock and persists late responses.
+                AbortSignal.timeout(120_000),
               );
               if (!refreshed?.accessToken) {
                 throw new Error("Token 刷新失败，请重新登录");
@@ -236,12 +230,7 @@ export function createV2Definition(shared: CodeBuddyShared) {
               return {
                 type: "oauth" as const,
                 methodID: credential.methodID as Credential.OAuth["methodID"],
-                access: refreshed.accessToken,
-                refresh: refreshed.refreshToken || credential.refresh,
-                expires: refreshed.expiresIn
-                  ? Date.now() + refreshed.expiresIn * 1000
-                  : Date.now() + 24 * 60 * 60 * 1000,
-                metadata: credential.metadata,
+                ...grantState(refreshed, environment, credential),
               } satisfies Credential.OAuth;
             },
           };

@@ -7,6 +7,7 @@ import * as path from "path";
 import * as os from "os";
 import { normalizeSseResponse } from "./sse.js";
 import { resolveTrustedEnvironment, CatalogError } from "./environment.js";
+import { authHeaders, parseTokenGrant, grantState, createRefreshSingleFlight, requestTokenRefresh, RefreshError, type TokenGrant } from "./auth-lifecycle.js";
 
 const PROVIDER_ID = "codebuddy";
 
@@ -54,24 +55,6 @@ interface AuthStateResponse {
   data?: {
     state: string;
     authUrl?: string;
-  };
-}
-
-interface TokenPollResponse {
-  code: number;
-  data?: {
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn?: number;
-  };
-}
-
-interface RefreshResponse {
-  code: number;
-  data?: {
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn?: number;
   };
 }
 
@@ -188,11 +171,8 @@ export const codebuddyShared = {
 
 const DISCOVERY_TIMEOUT_MS = 5000;
 
-let resolvedServerUrl = CONFIG.serverUrl;
-let resolvedDomain = CONFIG.domain;
-
-function currentEnvironment(): CodeBuddyEnvironment {
-  return { serverUrl: resolvedServerUrl, domain: resolvedDomain };
+function defaultEnvironment(): CodeBuddyEnvironment {
+  return resolveTrustedEnvironment(CONFIG.serverUrl);
 }
 
 function formatCredits(credits?: string | null): string | undefined {
@@ -296,7 +276,7 @@ function isPromotionActive(promotion: RemoteModelPromotion, now = new Date()): b
 
 async function fetchRemoteModels(
   accessToken: string,
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
   signal?: AbortSignal,
 ): Promise<RemoteModel[]> {
   const headers: Record<string, string> = {
@@ -448,7 +428,7 @@ function generateTraceId(): string {
 function buildAuthHeaders(
   accessToken: string,
   modelId?: string,
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
 ): Record<string, string> {
   const tenantId = resolveTenantId(accessToken);
   const enterpriseId = resolveEnterpriseId(accessToken);
@@ -507,7 +487,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function requestAuthState(
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
   signal?: AbortSignal,
 ): Promise<{ state: string; url: string }> {
   const params = new URLSearchParams({ platform: CONFIG.platform, ioa: "1" });
@@ -516,6 +496,7 @@ async function requestAuthState(
     {
       method: "POST",
       headers: {
+        ...authHeaders(environment),
         Accept: "application/json",
         "Content-Type": "application/json",
         "X-No-Authorization": "true",
@@ -524,15 +505,16 @@ async function requestAuthState(
         "X-No-Department-Info": "true",
       },
       signal,
+      redirect: "error",
     },
   );
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Auth state request failed: ${response.status} - ${text}`);
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Auth state request failed: HTTP ${response.status}`);
   }
   const data = (await response.json()) as AuthStateResponse;
   if (data.code !== 0 || !data.data?.state) {
-    throw new Error(`Invalid auth state response: ${JSON.stringify(data)}`);
+    throw new Error("Invalid auth state response");
   }
   const loginUrl =
     data.data.authUrl ||
@@ -544,18 +526,19 @@ async function pollForToken(
   state: string,
   expiresAt: number,
   signal?: AbortSignal,
-  environment = currentEnvironment(),
-): Promise<TokenPollResponse["data"] | null> {
+  environment = defaultEnvironment(),
+): Promise<TokenGrant | null> {
   while (Date.now() < expiresAt) {
     if (signal?.aborted) return null;
     await sleep(3000, signal);
     if (signal?.aborted) return null;
     try {
       const response = await fetch(
-        `${environment.serverUrl}/v2/plugin/auth/token?state=${state}`,
+        `${environment.serverUrl}/v2/plugin/auth/token?${new URLSearchParams({ state })}`,
         {
           method: "GET",
           headers: {
+            ...authHeaders(environment),
             Accept: "application/json",
             "X-No-Authorization": "true",
             "X-No-User-Id": "true",
@@ -563,11 +546,15 @@ async function pollForToken(
             "X-No-Department-Info": "true",
           },
           signal,
+          redirect: "error",
         },
       );
       if (response.ok) {
-        const data = (await response.json()) as TokenPollResponse;
-        if (data.code === 0 && data.data?.accessToken) return data.data;
+        const data = await response.json() as { code?: unknown; data?: unknown };
+        const grant = data.code === 0 ? parseTokenGrant(data.data) : undefined;
+        if (grant) return grant;
+      } else {
+        await response.body?.cancel().catch(() => {});
       }
     } catch {
       if (signal?.aborted) return null;
@@ -576,35 +563,19 @@ async function pollForToken(
   return null;
 }
 
-async function refreshAccessToken(
+// Lazily initialized: codebuddyShared is declared above this point.
+let refreshSingleFlight: ReturnType<typeof createRefreshSingleFlight> | undefined;
+function refreshAccessToken(
   refreshToken: string,
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
   signal?: AbortSignal,
-): Promise<RefreshResponse["data"] | null> {
-  try {
-    const response = await fetch(
-      `${environment.serverUrl}/v2/plugin/auth/token/refresh`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: `Bearer ${refreshToken}`,
-        },
-        signal,
-        redirect: "error",
-      },
-    );
-    if (!response.ok) return null;
-    const data = (await response.json()) as RefreshResponse;
-    if (data.code !== 0) return null;
-    return data.data || null;
-  } catch {
-    return null;
-  }
+): Promise<TokenGrant> {
+  refreshSingleFlight ??= createRefreshSingleFlight(requestTokenRefresh);
+  return refreshSingleFlight(refreshToken, environment, signal);
 }
 
 export const CodeBuddyAuthPlugin: Plugin = async (input) => {
+  let environment = defaultEnvironment();
   return {
     async config(config) {
       if (!config.provider) config.provider = {};
@@ -613,7 +584,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
           npm: "@ai-sdk/openai-compatible",
           name: "CodeBuddy",
           options: {
-            baseURL: `${resolvedServerUrl}/v2`,
+            baseURL: `${environment.serverUrl}/v2`,
             setCacheKey: true,
           },
           models: {},
@@ -626,9 +597,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
       const opts = (provider.options || {}) as Record<string, unknown>;
       provider.options = opts;
       const configuredBase = typeof opts.baseURL === "string" ? opts.baseURL : undefined;
-      const environment = resolveTrustedEnvironment(configuredBase);
-      resolvedServerUrl = environment.serverUrl;
-      resolvedDomain = environment.domain;
+      environment = resolveTrustedEnvironment(configuredBase);
       if (!provider.models) {
         provider.models = {};
       }
@@ -643,7 +612,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
         const auth = all[PROVIDER_ID];
         if (auth?.type === "oauth" && auth.access) {
           discovered = await fetchRemoteModels(
-            auth.access, currentEnvironment(), AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+            auth.access, environment, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
           );
         }
       } catch {
@@ -691,9 +660,10 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
     auth: {
       provider: PROVIDER_ID,
       async loader(getAuth, _provider) {
+        const boundEnvironment = environment;
         return {
           apiKey: "cli-proxy",
-          baseURL: resolvedServerUrl,
+          baseURL: boundEnvironment.serverUrl,
           async fetch(
             url: RequestInfo | URL,
             init?: RequestInit,
@@ -744,10 +714,10 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
 
             const doRequest = async (token: string) => {
               return fetch(
-                `${resolvedServerUrl}${CONFIG.chatCompletionsPath}`,
+                `${boundEnvironment.serverUrl}${CONFIG.chatCompletionsPath}`,
                 {
                   method: "POST",
-                  headers: buildAuthHeaders(token, resolvedModel),
+                  headers: buildAuthHeaders(token, resolvedModel, boundEnvironment),
                   body: JSON.stringify(requestBody),
                   signal: init?.signal,
                   redirect: "error",
@@ -757,29 +727,36 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
 
             let response = await doRequest(accessToken);
 
-            if (
-              (response.status === 401 || response.status === 403) &&
-              currentAuth.refresh
-            ) {
-              console.log("[codebuddy] Token expired, attempting refresh...");
-              const refreshed = await refreshAccessToken(
-                currentAuth.refresh, currentEnvironment(), init?.signal ?? undefined,
-              );
-              if (refreshed?.accessToken) {
-                accessToken = refreshed.accessToken;
-                const newExpires = refreshed.expiresIn
-                  ? Date.now() + refreshed.expiresIn * 1000
-                  : Date.now() + 24 * 60 * 60 * 1000;
-                await input.client.auth.set({
-                  path: { id: PROVIDER_ID },
-                  body: {
-                    type: "oauth",
-                    access: refreshed.accessToken,
-                    refresh: refreshed.refreshToken || currentAuth.refresh,
-                    expires: newExpires,
-                  },
-                });
-                response = await doRequest(accessToken);
+            if (response.status === 401 && currentAuth.refresh && !init?.signal?.aborted) {
+              // Do not rotate an old grant after an account change. V1 lacks
+              // the modern host's cross-process credential persistence lock.
+              const latest = await getAuth();
+              if (latest.type === "oauth" && latest.access === currentAuth.access &&
+                  latest.refresh === currentAuth.refresh) {
+                try {
+                  const refreshed = await refreshAccessToken(
+                    currentAuth.refresh, boundEnvironment, AbortSignal.timeout(120_000),
+                  );
+                  const beforeStore = await getAuth();
+                  if (beforeStore.type === "oauth" && beforeStore.access === currentAuth.access &&
+                      beforeStore.refresh === currentAuth.refresh) {
+                    const next = grantState(refreshed, boundEnvironment, currentAuth);
+                    // Finish persistence even if the original model caller cancelled.
+                    await input.client.auth.set({
+                      path: { id: PROVIDER_ID },
+                      body: { type: "oauth", access: next.access, refresh: next.refresh, expires: next.expires },
+                    });
+                    await response.body?.cancel().catch(() => {});
+                    init?.signal?.throwIfAborted();
+                    response = await doRequest(next.access);
+                  }
+                } catch (error) {
+                  if (init?.signal?.aborted) throw init.signal.reason;
+                  if (!(error instanceof RefreshError)) throw error;
+                  console.warn(`[codebuddy] Refresh failed: ${error.kind}`);
+                  // Do not retry a potentially rotated refresh grant, or discard the
+                  // upstream authentication error when renewal is not confirmed.
+                }
               }
             }
 
@@ -797,7 +774,8 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
           label: "IOA 登录 (浏览器)",
           type: "oauth",
           async authorize() {
-            const authState = await requestAuthState();
+            const boundEnvironment = environment;
+            const authState = await requestAuthState(boundEnvironment, AbortSignal.timeout(15_000));
             const expiresAt = Date.now() + 10 * 60 * 1000;
             return {
               url: authState.url,
@@ -807,16 +785,12 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
                 const tokenData = await pollForToken(
                   authState.state,
                   expiresAt,
+                  AbortSignal.timeout(10 * 60 * 1000),
+                  boundEnvironment,
                 );
                 if (!tokenData) return { type: "failed" as const };
-                return {
-                  type: "success" as const,
-                  access: tokenData.accessToken,
-                  refresh: tokenData.refreshToken || "",
-                  expires: tokenData.expiresIn
-                    ? Date.now() + tokenData.expiresIn * 1000
-                    : Date.now() + 24 * 60 * 60 * 1000,
-                };
+                const next = grantState(tokenData, boundEnvironment);
+                return { type: "success" as const, access: next.access, refresh: next.refresh, expires: next.expires };
               },
             };
           },
@@ -825,7 +799,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
     },
     async "chat.params"(input, output) {
       if (input.model.providerID !== PROVIDER_ID) return;
-      output.options.baseURL = resolvedServerUrl;
+      output.options.baseURL = environment.serverUrl;
     },
   } satisfies Hooks;
 };

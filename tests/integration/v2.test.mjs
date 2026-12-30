@@ -61,6 +61,9 @@ function fixture(initial) {
     fetchRemoteModels: async (...args) => { calls++; return state.fetch(...args); },
     buildAuthHeaders: token => ({ "x-fixture-credential": token }),
     normalizeSseResponse: response => response,
+    requestAuthState: async () => ({ state: "fixture-state", url: "https://example.invalid/login" }),
+    pollForToken: async () => ({ accessToken: "fixture-new", refreshToken: "fixture-refresh", expiresIn: 3600, refreshExpiresIn: 7200 }),
+    refreshAccessToken: (...args) => state.refresh(...args),
     readV1AuthToken: () => { throw new Error("must not use V1 credential"); },
     resolveModel: () => { throw new Error("must not override selected model"); }
   };
@@ -156,4 +159,47 @@ test("partial setup failure disposes all completed registrations", async () => {
   h.state.failHook = "http.response";
   await assert.rejects(h.setup(), /fixture registration failure/);
   assert.equal(h.disposed(), 3);
+});
+
+test("V2 refresh callback keeps environment and rotated grant metadata, including expiry", async () => {
+  const h = fixture(connection("a"));
+  h.state.refresh = async (token, environment, signal) => {
+    assert.equal(token, "fixture-refresh");
+    assert.equal(environment.serverUrl, origin);
+    assert.equal(environment.domain, "www.codebuddy.cn");
+    assert.equal(signal.aborted, false);
+    return { accessToken: "renewed", refreshToken: "rotated", expiresIn: 3600, refreshExpiresIn: 7200, domain: "www.codebuddy.cn" };
+  };
+  const cleanup = await h.setup();
+  try {
+    const auth = await h.oauth().authorize({});
+    const first = await auth.callback;
+    assert.equal(first.metadata.codebuddyOrigin, origin);
+    assert.equal(first.metadata.codebuddyDomain, "www.codebuddy.cn");
+    const renewed = await h.oauth().refresh(first);
+    assert.equal(renewed.access, "renewed");
+    assert.equal(renewed.refresh, "rotated");
+    assert.equal(renewed.metadata.codebuddyOrigin, origin);
+    assert.ok(renewed.expires > Date.now() + 3500000);
+    assert.ok(renewed.metadata.refreshExpiresAt > Date.now() + 7100000);
+  } finally { await cleanup(); }
+});
+
+test("V2 teardown does not abort an already submitted token rotation", async () => {
+  const h = fixture(connection("a"));
+  const cleanup = await h.setup();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let capturedSignal;
+  h.state.refresh = async (_token, _environment, signal) => {
+    capturedSignal = signal;
+    await gate;
+    assert.equal(signal.aborted, false);
+    return { accessToken: "new", refreshToken: "rotated", expiresIn: 3600 };
+  };
+  const operation = h.oauth().refresh(credential("a"));
+  await cleanup();
+  assert.equal(capturedSignal.aborted, false);
+  release();
+  assert.equal((await operation).refresh, "rotated");
 });
