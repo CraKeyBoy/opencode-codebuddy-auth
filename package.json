@@ -24,6 +24,7 @@
   },
   "scripts": {
     "build": "tsc && node build.tui.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

@@ -2,12 +2,16 @@ import { Plugin, Provider, Model, Credential, Integration } from "@opencode/plug
 import type { Context } from "@opencode/plugin/promise/plugin";
 import type { IntegrationEditor, IntegrationMethodRegistration } from "@opencode/plugin/promise/integration";
 import type { SessionHttpRequest, SessionHttpResponse } from "@opencode/plugin/promise/session";
+import { modelLimits, reasoningPolicy, samplingDefaults } from "./model-policy.js";
 
 export interface RemoteModelLike {
   id: string;
   name: string;
   maxInputTokens?: number;
   maxOutputTokens?: number;
+  contextWindow?: { supportedLengths?: number[]; defaultLength?: number } | null;
+  temperature?: number;
+  top_p?: number;
   supportsToolCall?: boolean;
   supportsImages?: boolean;
   supportsReasoning?: boolean;
@@ -109,41 +113,25 @@ function toV2Model(m: RemoteModelLike, shared: CodeBuddyShared): V2Model {
   ) as V2Model;
   const creditLabel = shared.formatCredits(m.credits);
   info.name = creditLabel ? `${m.name} (${creditLabel})` : m.name;
-  info.limit = {
-    context: m.maxInputTokens ?? 168000,
-    output: m.maxOutputTokens ?? 32000,
-  };
+  info.limit = modelLimits(m);
   info.capabilities = {
     tools: m.supportsToolCall !== false,
     input: m.supportsImages ? ["text", "image"] : ["text"],
     output: ["text"],
   };
-  const settings: Record<string, unknown> = {};
-  const effort = m.reasoning?.effort ?? m.reasoning?.defaultEffort;
-  if (effort) settings.reasoningEffort = effort;
-  if (m.reasoning?.summary) info.body = { reasoning_summary: m.reasoning.summary };
-  const supportedEfforts = Array.from(
-    new Set(
-      (m.reasoning?.supportedEfforts ?? [])
-        .map((value) => value.trim())
-        .filter((value) => value.length > 0 && value !== "none"),
-    ),
-  );
-  const variantEfforts = [
-    ...(m.reasoning?.canDisableThinking ? ["none"] : []),
-    ...supportedEfforts,
-  ];
-  info.variants = variantEfforts.map((variantEffort) => ({
-    id: Model.VariantID.make(variantEffort),
-    settings: { reasoningEffort: variantEffort },
+  const settings: Record<string, unknown> = samplingDefaults(m);
+  const reasoning = reasoningPolicy(m);
+  if (reasoning.effort) settings.reasoningEffort = reasoning.effort;
+  if (reasoning.supported && m.reasoning?.summary) {
+    info.body = { reasoning_summary: m.reasoning.summary };
+  }
+  info.variants = reasoning.variants.map((effort) => ({
+    id: Model.VariantID.make(effort),
+    settings: { reasoningEffort: effort },
   }));
-  const supportsReasoning =
-    m.supportsReasoning ||
-    m.onlyReasoning ||
-    (m.reasoning?.supportedEfforts?.length ?? 0) > 0;
   info.compatibility = {
-    ...(supportsReasoning ? { reasoningField: "reasoning_content" } : {}),
-    ...(m.onlyReasoning ? { requireReasoning: true } : {}),
+    ...(reasoning.supported ? { reasoningField: "reasoning_content" } : {}),
+    ...(reasoning.required ? { requireReasoning: true } : {}),
     supportsPromptCacheKey: true,
   };
   const badgeLabel = m.badge?.label?.trim();
