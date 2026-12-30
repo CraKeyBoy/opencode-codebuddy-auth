@@ -305,8 +305,10 @@ export function createV2Definition(shared: CodeBuddyShared) {
       const eventTask = (async () => {
         for await (const event of ctx.event.subscribe({ signal: lifecycle.signal })) {
           if (!["integration.updated", "credential.updated", "credential.switched"].includes(event.type)) continue;
-          if (event.location && (event.location.directory !== ctx.location.directory ||
-              event.location.workspaceID !== ctx.location.workspaceID)) continue;
+          if (event.location && event.location.directory !== ctx.location.directory) continue;
+          // LocationPublicRef in older SDKs does not always expose a workspace ID.
+          if (event.location && "workspaceID" in event.location && "workspaceID" in ctx.location &&
+              event.location.workspaceID !== ctx.location.workspaceID) continue;
           void loadModels().catch(() => {
             if (!lifecycle.signal.aborted) console.warn("[codebuddy] Model registry refresh failed");
           });
