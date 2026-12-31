@@ -5,6 +5,9 @@ import type {
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { normalizeSseResponse } from "./sse.js";
+import { resolveTrustedEnvironment, CatalogError, readCatalogJson } from "./environment.js";
+import { authHeaders, parseTokenGrant, grantState, createRefreshSingleFlight, requestTokenRefresh, RefreshError, type TokenGrant } from "./auth-lifecycle.js";
 
 const PROVIDER_ID = "codebuddy";
 
@@ -55,24 +58,6 @@ interface AuthStateResponse {
   };
 }
 
-interface TokenPollResponse {
-  code: number;
-  data?: {
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn?: number;
-  };
-}
-
-interface RefreshResponse {
-  code: number;
-  data?: {
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn?: number;
-  };
-}
-
 interface OpenAIRequest {
   model?: string;
   stream?: boolean;
@@ -118,6 +103,9 @@ interface RemoteModel {
   name: string;
   maxInputTokens?: number;
   maxOutputTokens?: number;
+  contextWindow?: { supportedLengths?: number[]; defaultLength?: number } | null;
+  temperature?: number;
+  top_p?: number;
   supportsToolCall?: boolean;
   supportsImages?: boolean;
   supportsReasoning?: boolean;
@@ -183,11 +171,8 @@ export const codebuddyShared = {
 
 const DISCOVERY_TIMEOUT_MS = 5000;
 
-let resolvedServerUrl = CONFIG.serverUrl;
-let resolvedDomain = CONFIG.domain;
-
-function currentEnvironment(): CodeBuddyEnvironment {
-  return { serverUrl: resolvedServerUrl, domain: resolvedDomain };
+function defaultEnvironment(): CodeBuddyEnvironment {
+  return resolveTrustedEnvironment(CONFIG.serverUrl);
 }
 
 function formatCredits(credits?: string | null): string | undefined {
@@ -291,7 +276,7 @@ function isPromotionActive(promotion: RemoteModelPromotion, now = new Date()): b
 
 async function fetchRemoteModels(
   accessToken: string,
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
   signal?: AbortSignal,
 ): Promise<RemoteModel[]> {
   const headers: Record<string, string> = {
@@ -309,11 +294,22 @@ async function fetchRemoteModels(
     "X-Product": CONFIG.product,
     "User-Agent": `${CONFIG.ideName}/${CONFIG.ideVersion} CodeBuddy/${CONFIG.appVersion}`,
   };
-  const resp = await fetch(`${environment.serverUrl}/v3/config`, { headers, signal });
-  if (!resp.ok) return [];
-  const body = (await resp.json()) as RemoteConfigResponse;
-  if (body.code !== 0 || !body.data) return [];
-  const allModels = body.data.models || [];
+  let resp: Response;
+  try {
+    resp = await fetch(`${environment.serverUrl}/v3/config`, { headers, signal, redirect: "error" });
+  } catch (error) {
+    if (signal?.aborted && signal.reason?.name !== "TimeoutError") throw error;
+    throw new CatalogError("Model discovery transport failed", true);
+  }
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    throw new CatalogError(`Model discovery failed: HTTP ${resp.status}`, resp.status === 429 || resp.status >= 500);
+  }
+  const body = (await readCatalogJson(resp, signal)) as RemoteConfigResponse;
+  if (!body || body.code !== 0 || !body.data || !Array.isArray(body.data.models) || !Array.isArray(body.data.agents)) {
+    throw new CatalogError("Invalid model discovery response", false);
+  }
+  const allModels = body.data.models.filter(m => m && typeof m.id === "string" && typeof m.name === "string");
   const modelMap = new Map(allModels.map((m) => [m.id, m]));
   const promotionBadges = new Map<string, RemoteModelBadge>();
   const promotionHovers = new Map<string, RemoteModelHover>();
@@ -351,7 +347,7 @@ async function fetchRemoteModels(
   }
   const craftAgent = (body.data.agents || []).find((a) => a.name === CONFIG.agentIntent);
   const craftIds = craftAgent?.models || [];
-  if (craftIds.length === 0) return [DEFAULT_MODEL];
+  if (!Array.isArray(craftIds) || craftIds.length === 0) return [];
   return craftIds
     .map((id) => {
       const model = modelMap.get(id);
@@ -432,13 +428,21 @@ function generateTraceId(): string {
 function buildAuthHeaders(
   accessToken: string,
   modelId?: string,
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
+  stableConversationId?: string,
 ): Record<string, string> {
+  if (stableConversationId !== undefined && !/^[0-9a-f]{32}$/.test(stableConversationId)) {
+    throw new Error("Invalid CodeBuddy conversation ID");
+  }
   const tenantId = resolveTenantId(accessToken);
   const enterpriseId = resolveEnterpriseId(accessToken);
   const userId = resolveUserId(accessToken);
-  const conversationId = generateTraceId();
+  const conversationId = stableConversationId ?? generateTraceId();
   const messageId = generateTraceId();
+  // Preserve the legacy V1 header relationship when no session ID is supplied.
+  // In V2 each physical request gets fresh request/message/trace identifiers.
+  const requestId = stableConversationId ? generateTraceId() : messageId;
+  const conversationRequestId = stableConversationId ? generateTraceId() : messageId;
   const traceId = generateTraceId();
   const spanId = generateTraceId().slice(0, 16);
   const parentSpanId = generateTraceId().slice(0, 16);
@@ -448,9 +452,9 @@ function buildAuthHeaders(
     "Content-Type": "application/json",
     "X-Requested-With": "XMLHttpRequest",
     Authorization: `Bearer ${accessToken}`,
-    "X-Request-ID": messageId,
+    "X-Request-ID": requestId,
     "X-Conversation-ID": conversationId,
-    "X-Conversation-Request-ID": messageId,
+    "X-Conversation-Request-ID": conversationRequestId,
     "X-Conversation-Message-ID": messageId,
     "X-Agent-Intent": CONFIG.agentIntent,
     "X-IDE-Type": CONFIG.ideType,
@@ -477,68 +481,6 @@ function buildAuthHeaders(
   return headers;
 }
 
-function normalizeSseLine(line: string): string {
-  const carriageReturn = line.endsWith("\r") ? "\r" : "";
-  const content = carriageReturn ? line.slice(0, -1) : line;
-  const match = /^(\s*data:\s*)(.+)$/.exec(content);
-  if (!match || match[2] === "[DONE]") return line;
-
-  try {
-    const data = JSON.parse(match[2]) as Record<string, unknown>;
-    if (!Array.isArray(data.choices)) return line;
-    let changed = false;
-    for (const choice of data.choices) {
-      if (!choice || typeof choice !== "object") continue;
-      const delta = (choice as Record<string, unknown>).delta;
-      if (!delta || typeof delta !== "object" || Array.isArray(delta)) continue;
-      const record = delta as Record<string, unknown>;
-      if (Array.isArray(record.tool_calls) && record.tool_calls.length === 0) {
-        delete record.tool_calls;
-        changed = true;
-      }
-    }
-    if (!changed) return line;
-    return `${match[1]}${JSON.stringify(data)}${carriageReturn}`;
-  } catch {
-    return line;
-  }
-}
-
-function normalizeSseResponse(response: Response): Response {
-  if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
-    return response;
-  }
-
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  let buffer = "";
-  const body = response.body.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        buffer += decoder.decode(chunk, { stream: true });
-        let newline = buffer.indexOf("\n");
-        while (newline !== -1) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          controller.enqueue(encoder.encode(`${normalizeSseLine(line)}\n`));
-          newline = buffer.indexOf("\n");
-        }
-      },
-      flush(controller) {
-        buffer += decoder.decode();
-        if (buffer) controller.enqueue(encoder.encode(normalizeSseLine(buffer)));
-      },
-    }),
-  );
-  const headers = new Headers(response.headers);
-  headers.delete("content-length");
-  return new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
-}
-
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -553,7 +495,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function requestAuthState(
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
   signal?: AbortSignal,
 ): Promise<{ state: string; url: string }> {
   const params = new URLSearchParams({ platform: CONFIG.platform, ioa: "1" });
@@ -562,6 +504,7 @@ async function requestAuthState(
     {
       method: "POST",
       headers: {
+        ...authHeaders(environment),
         Accept: "application/json",
         "Content-Type": "application/json",
         "X-No-Authorization": "true",
@@ -570,15 +513,16 @@ async function requestAuthState(
         "X-No-Department-Info": "true",
       },
       signal,
+      redirect: "error",
     },
   );
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Auth state request failed: ${response.status} - ${text}`);
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Auth state request failed: HTTP ${response.status}`);
   }
   const data = (await response.json()) as AuthStateResponse;
   if (data.code !== 0 || !data.data?.state) {
-    throw new Error(`Invalid auth state response: ${JSON.stringify(data)}`);
+    throw new Error("Invalid auth state response");
   }
   const loginUrl =
     data.data.authUrl ||
@@ -590,18 +534,19 @@ async function pollForToken(
   state: string,
   expiresAt: number,
   signal?: AbortSignal,
-  environment = currentEnvironment(),
-): Promise<TokenPollResponse["data"] | null> {
+  environment = defaultEnvironment(),
+): Promise<TokenGrant | null> {
   while (Date.now() < expiresAt) {
     if (signal?.aborted) return null;
     await sleep(3000, signal);
     if (signal?.aborted) return null;
     try {
       const response = await fetch(
-        `${environment.serverUrl}/v2/plugin/auth/token?state=${state}`,
+        `${environment.serverUrl}/v2/plugin/auth/token?${new URLSearchParams({ state })}`,
         {
           method: "GET",
           headers: {
+            ...authHeaders(environment),
             Accept: "application/json",
             "X-No-Authorization": "true",
             "X-No-User-Id": "true",
@@ -609,11 +554,15 @@ async function pollForToken(
             "X-No-Department-Info": "true",
           },
           signal,
+          redirect: "error",
         },
       );
       if (response.ok) {
-        const data = (await response.json()) as TokenPollResponse;
-        if (data.code === 0 && data.data?.accessToken) return data.data;
+        const data = await response.json() as { code?: unknown; data?: unknown };
+        const grant = data.code === 0 ? parseTokenGrant(data.data) : undefined;
+        if (grant) return grant;
+      } else {
+        await response.body?.cancel().catch(() => {});
       }
     } catch {
       if (signal?.aborted) return null;
@@ -622,34 +571,19 @@ async function pollForToken(
   return null;
 }
 
-async function refreshAccessToken(
+// Lazily initialized: codebuddyShared is declared above this point.
+let refreshSingleFlight: ReturnType<typeof createRefreshSingleFlight> | undefined;
+function refreshAccessToken(
   refreshToken: string,
-  environment = currentEnvironment(),
+  environment = defaultEnvironment(),
   signal?: AbortSignal,
-): Promise<RefreshResponse["data"] | null> {
-  try {
-    const response = await fetch(
-      `${environment.serverUrl}/v2/plugin/auth/token/refresh`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: `Bearer ${refreshToken}`,
-        },
-        signal,
-      },
-    );
-    if (!response.ok) return null;
-    const data = (await response.json()) as RefreshResponse;
-    if (data.code !== 0) return null;
-    return data.data || null;
-  } catch {
-    return null;
-  }
+): Promise<TokenGrant> {
+  refreshSingleFlight ??= createRefreshSingleFlight(requestTokenRefresh);
+  return refreshSingleFlight(refreshToken, environment, signal);
 }
 
 export const CodeBuddyAuthPlugin: Plugin = async (input) => {
+  let environment = defaultEnvironment();
   return {
     async config(config) {
       if (!config.provider) config.provider = {};
@@ -658,7 +592,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
           npm: "@ai-sdk/openai-compatible",
           name: "CodeBuddy",
           options: {
-            baseURL: `${resolvedServerUrl}/v2`,
+            baseURL: `${environment.serverUrl}/v2`,
             setCacheKey: true,
           },
           models: {},
@@ -671,15 +605,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
       const opts = (provider.options || {}) as Record<string, unknown>;
       provider.options = opts;
       const configuredBase = typeof opts.baseURL === "string" ? opts.baseURL : undefined;
-      if (configuredBase) {
-        try {
-          const u = new URL(configuredBase);
-          resolvedServerUrl = `${u.protocol}//${u.host}`;
-          if (resolvedServerUrl.includes("codebuddy.ai")) {
-            resolvedDomain = "www.codebuddy.ai";
-          }
-        } catch {}
-      }
+      environment = resolveTrustedEnvironment(configuredBase);
       if (!provider.models) {
         provider.models = {};
       }
@@ -693,13 +619,9 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
         const all = JSON.parse(raw) as Record<string, { type: string; access?: string }>;
         const auth = all[PROVIDER_ID];
         if (auth?.type === "oauth" && auth.access) {
-          const work = fetchRemoteModels(auth.access);
-          discovered = await Promise.race([
-            work,
-            new Promise<RemoteModel[]>((resolve) =>
-              setTimeout(() => resolve([]), DISCOVERY_TIMEOUT_MS),
-            ),
-          ]);
+          discovered = await fetchRemoteModels(
+            auth.access, environment, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+          );
         }
       } catch {
         // auth not available yet, use fallback
@@ -746,9 +668,10 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
     auth: {
       provider: PROVIDER_ID,
       async loader(getAuth, _provider) {
+        const boundEnvironment = environment;
         return {
           apiKey: "cli-proxy",
-          baseURL: resolvedServerUrl,
+          baseURL: boundEnvironment.serverUrl,
           async fetch(
             url: RequestInfo | URL,
             init?: RequestInit,
@@ -763,7 +686,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
               throw new Error("缺少 access token，请重新登录");
             }
 
-            let accessToken = currentAuth.access;
+            const accessToken = currentAuth.access;
             const body = init?.body;
             if (!body) {
               return new Response(
@@ -799,50 +722,55 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
 
             const doRequest = async (token: string) => {
               return fetch(
-                `${resolvedServerUrl}${CONFIG.chatCompletionsPath}`,
+                `${boundEnvironment.serverUrl}${CONFIG.chatCompletionsPath}`,
                 {
                   method: "POST",
-                  headers: buildAuthHeaders(token, resolvedModel),
+                  headers: buildAuthHeaders(token, resolvedModel, boundEnvironment),
                   body: JSON.stringify(requestBody),
+                  signal: init?.signal,
+                  redirect: "error",
                 },
               );
             };
 
             let response = await doRequest(accessToken);
 
-            if (
-              (response.status === 401 || response.status === 403) &&
-              currentAuth.refresh
-            ) {
-              console.log("[codebuddy] Token expired, attempting refresh...");
-              const refreshed = await refreshAccessToken(currentAuth.refresh);
-              if (refreshed?.accessToken) {
-                accessToken = refreshed.accessToken;
-                const newExpires = refreshed.expiresIn
-                  ? Date.now() + refreshed.expiresIn * 1000
-                  : Date.now() + 24 * 60 * 60 * 1000;
-                await input.client.auth.set({
-                  path: { id: PROVIDER_ID },
-                  body: {
-                    type: "oauth",
-                    access: refreshed.accessToken,
-                    refresh: refreshed.refreshToken || currentAuth.refresh,
-                    expires: newExpires,
-                  },
-                });
-                response = await doRequest(accessToken);
+            if (response.status === 401 && currentAuth.refresh && !init?.signal?.aborted) {
+              // Do not rotate an old grant after an account change. V1 lacks
+              // the modern host's cross-process credential persistence lock.
+              const latest = await getAuth();
+              if (latest.type === "oauth" && latest.access === currentAuth.access &&
+                  latest.refresh === currentAuth.refresh) {
+                try {
+                  const refreshed = await refreshAccessToken(
+                    currentAuth.refresh, boundEnvironment, AbortSignal.timeout(120_000),
+                  );
+                  const beforeStore = await getAuth();
+                  if (beforeStore.type === "oauth" && beforeStore.access === currentAuth.access &&
+                      beforeStore.refresh === currentAuth.refresh) {
+                    const next = grantState(refreshed, boundEnvironment, currentAuth);
+                    // Finish persistence even if the original model caller cancelled.
+                    await input.client.auth.set({
+                      path: { id: PROVIDER_ID },
+                      body: { type: "oauth", access: next.access, refresh: next.refresh, expires: next.expires },
+                    });
+                    await response.body?.cancel().catch(() => {});
+                    init?.signal?.throwIfAborted();
+                    response = await doRequest(next.access);
+                  }
+                } catch (error) {
+                  if (init?.signal?.aborted) throw init.signal.reason;
+                  if (!(error instanceof RefreshError)) throw error;
+                  console.warn(`[codebuddy] Refresh failed: ${error.kind}`);
+                  // Do not retry a potentially rotated refresh grant, or discard the
+                  // upstream authentication error when renewal is not confirmed.
+                }
               }
             }
 
             if (!response.ok) {
-              const errorText = await response.text();
-              console.error(
-                `[codebuddy] API error: ${response.status} - ${errorText}`,
-              );
-              return new Response(errorText, {
-                status: response.status,
-                headers: { "Content-Type": "application/json" },
-              });
+              // Preserve the upstream error and Retry-After for the host; never log its body.
+              return response;
             }
 
             return normalizeSseResponse(response);
@@ -854,7 +782,8 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
           label: "IOA 登录 (浏览器)",
           type: "oauth",
           async authorize() {
-            const authState = await requestAuthState();
+            const boundEnvironment = environment;
+            const authState = await requestAuthState(boundEnvironment, AbortSignal.timeout(15_000));
             const expiresAt = Date.now() + 10 * 60 * 1000;
             return {
               url: authState.url,
@@ -864,16 +793,12 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
                 const tokenData = await pollForToken(
                   authState.state,
                   expiresAt,
+                  AbortSignal.timeout(10 * 60 * 1000),
+                  boundEnvironment,
                 );
                 if (!tokenData) return { type: "failed" as const };
-                return {
-                  type: "success" as const,
-                  access: tokenData.accessToken,
-                  refresh: tokenData.refreshToken || "",
-                  expires: tokenData.expiresIn
-                    ? Date.now() + tokenData.expiresIn * 1000
-                    : Date.now() + 24 * 60 * 60 * 1000,
-                };
+                const next = grantState(tokenData, boundEnvironment);
+                return { type: "success" as const, access: next.access, refresh: next.refresh, expires: next.expires };
               },
             };
           },
@@ -882,7 +807,7 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
     },
     async "chat.params"(input, output) {
       if (input.model.providerID !== PROVIDER_ID) return;
-      output.options.baseURL = resolvedServerUrl;
+      output.options.baseURL = environment.serverUrl;
     },
   } satisfies Hooks;
 };

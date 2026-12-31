@@ -1,40 +1,35 @@
 # AGENTS.md
 
-## 项目概述
+## Project
 
-OpenCode 插件，为 CodeBuddy 提供 IOA OAuth 认证和请求拦截。单文件项目，入口 `src/index.ts`。
+OpenCode plugin for CodeBuddy, with separate V1 and V2 adapters.
 
-## 构建
+- `src/index.ts`: compatibility entry point.
+- `src/v1.ts`: legacy adapter and shared model discovery/transport.
+- `src/v2.ts`: V2 Integration, provider and session hooks; never fall back to V1 credentials.
+- `src/environment.ts`: service origin, credential binding and catalog failure classification.
+- `src/model-policy.ts`: model budget, reasoning and sampling mapping.
+- `src/sse.ts`: streaming response normalization.
+- `src/tui*.tsx`: version-specific sidebar adapters and shared rendering.
 
-```bash
-npm install && npm run build   # tsc 编译到 dist/
+## Verification
+
+Use Node 22 or 24:
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm run build
+npm run test:integration
+npm pack --dry-run --ignore-scripts
 ```
 
-无测试、无 lint、无 CI。只有 `npm run build`。
+Integration tests load the compiled V2 adapter and use synthetic credentials and a controlled host fixture. They are not live model tests. Never commit credentials, private client request traces, or proprietary npm/VSIX bundles. The workflow also checks OpenCode V2.7.0 SDK and OpenTUI 0.9.18 separately from the lockfile baseline.
 
-## 架构要点
+## Invariants
 
-- `src/index.ts` 是唯一源文件，导出 `CodeBuddyAuthPlugin`（Plugin 类型）和 default export
-- 运行时作为 OpenCode 插件加载，通过自定义 `fetch` 拦截 `/chat/completions` 请求并注入 CodeBuddy 认证 headers
-- `@opencode-ai/plugin` 是 peer dependency，仅开发时安装
-
-### 核心 Hooks
-
-1. **config** — 启动时从 `~/.local/share/opencode/auth.json` 读取已保存的 access token，调用 `GET /v3/config` 动态获取 craft agent 可用模型，注入到 `config.provider.codebuddy.models`；未登录或获取失败时 fallback 为 `auto` 默认模型；不覆盖用户手动声明的 models
-2. **auth** — IOA OAuth 登录流程（浏览器 → 轮询 token），loader 返回自定义 fetch 拦截请求
-3. **chat.params** — 设置 baseURL
-
-### 用户配置
-
-`codebuddy` 不在 models.dev 数据库中，插件通过 `config` hook 自动创建 `provider.codebuddy`（如未声明），并动态注入 models。支持三种配置方式：
-1. 只加 `plugin`，不声明 provider（推荐，全自动）
-2. 声明 provider 不声明 models（自动发现模型）
-3. 手动声明 provider + models（完全手动控制）
-
-## 环境
-
-- 国内版 API：`copilot.tencent.com`，`X-Domain: www.codebuddy.cn`
-- 国际版 API：`www.codebuddy.ai`，`X-Domain: www.codebuddy.ai`
-- 切换环境需同时改 `CONFIG.serverUrl` 和 `CONFIG.domain`
-- 模型列表通过 `GET /v3/config` 获取（需 access token），可能随时变化
-- Token 存储路径：`~/.local/share/opencode/auth.json`，config hook 直接读取该文件获取 token
+- Preserve user model selection and host-owned Agent/tool behavior.
+- Only send credentials to an explicitly trusted, matching service origin. No silent account fallback.
+- Bind a discovered inventory to the connection that supplied it; do not retain it after account changes or authorization errors.
+- Treat unverified upstream capabilities as unknown; do not claim protocol parity based on mocks.
+- Do not bypass official authorization or extract private client credentials. Provider-level local CLI delegation is blocked until a supported mechanism is verified.

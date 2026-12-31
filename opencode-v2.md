@@ -84,6 +84,14 @@ opencode auth login codebuddy
 
 选择 `IOA 登录 (浏览器)` 后，OpenCode 会显示登录 URL 并等待浏览器授权。授权凭证由 OpenCode V2 的 integration 系统保存和刷新，不再直接依赖 V1 的 `auth.json`。
 
+### 本地 CodeBuddy CLI 认证复用（当前阻塞）
+
+本地 CodeBuddy CLI 2.192.0 已验证登录状态可由官方客户端使用，但未发现
+官方支持的 Provider 级凭据委托或导出接口。其 Agent 级 ACP 接口不能
+等价替代 OpenCode 的模型 Provider。本插件不会读取、逆向或解密私有
+客户端凭据，也不会自动回退到其他账号。当前继续使用 OpenCode V2
+Integration 的浏览器 OAuth；待官方提供受支持的委托机制后再实现免重复登录。
+
 ## 模型
 
 登录后运行：
@@ -98,9 +106,20 @@ CodeBuddy 模型以 `codebuddy/` 开头，例如：
 opencode run --model codebuddy/auto '只回答 OK'
 ```
 
-模型由 CodeBuddy `/v3/config` 动态返回。登录前或模型发现失败时，插件只提供 `codebuddy/auto` 作为兜底模型。
+模型由 CodeBuddy `/v3/config` 动态返回。登录前不发布未确认的模型；仅同一认证连接的临时网络错误可保留有效目录。
 
 模型名保留 CodeBuddy credits 后缀，例如 `Hy3 (Free)`、`Hy4 preview (x0.29)`。
+活动 Badge 与基础积分倍率分别展示，不根据活动文案推断实际消耗。
+
+模型预算采用保守的本地策略：未确认服务端总上下文窗口前，不将
+maxInputTokens 与 maxOutputTokens 相加。正常模型保持原有 context 和
+output，已声明的 input 受有效 context 约束。若 output 大于等于
+context 上限，则本地输出预算降为不超过 32000 且不超过该上限的一半。
+这是安全上限，不代表服务端实际能力；用户仍可按已验证契约明确配置覆盖。
+
+V2 同一认证连接、服务环境、Session 和请求类别使用稳定的不透明会话标识，
+请求级标识每次重新生成。V1 保持原有调用兼容。缓存命中和积分节省必须以
+实际服务端 Usage 为准；插件不估造缓存数据。
 
 ## TUI
 
@@ -159,7 +178,7 @@ opencode run --model codebuddy/hy3 \
 | TUI 配置 | `tui.json` + `plugin` | 全局 `cli.json` + `plugins` |
 | 凭证存储 | `auth.json` | OpenCode V2 integration storage |
 
-首次迁移时建议重新执行 V2 登录。插件会尝试读取现有 V1 access token 以帮助模型发现，但 V2 的自动刷新和账号切换依赖 V2 integration 凭证。
+V2 不再读取 V1 access token。旧版 OAuth 凭据未记录服务环境，需重新授权一次；新凭据与可信 HTTPS 服务 origin 绑定。国际版必须在 plugins[].options.baseURL 中配置，手动 provider baseURL 必须一致。V2 不再通过 CODEBUDDY_DEFAULT_MODEL 强制覆盖模型。
 
 ## 排查
 
@@ -182,7 +201,7 @@ opencode models
 
 ### 动态模型加载失败
 
-配置或插件更新后先完全退出并重启 OpenCode。如果只有 `codebuddy/auto`：
+配置或插件更新后先完全退出并重启 OpenCode。如果模型目录为空：
 
 1. 运行 `opencode auth list` 确认 CodeBuddy 已登录。
 2. 重新运行 `opencode auth login codebuddy`。

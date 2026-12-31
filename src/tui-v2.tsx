@@ -38,7 +38,7 @@ export async function setupV2(ctx: Context): Promise<() => void> {
           return { id: model.id, name: details?.name ?? model.name ?? model.id, ...details };
         }),
     );
-    return <ModelCatalog palette={palette} models={models} />;
+    return <ModelCatalog palette={palette} models={models} showEmpty />;
   }
 
   return ctx.ui.slot({

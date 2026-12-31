@@ -1,0 +1,42 @@
+name: Compatibility checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - feat/v2-cli-compatibility
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:integration
+      - run: npm pack --dry-run --ignore-scripts
+
+  latest-v2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Exercise the new host SDK without silently changing the locked V1/V2 baseline.
+      - run: npm install --ignore-scripts --no-save --package-lock=false @opencode/plugin@2.7.0 @opentui/core@0.9.18 @opentui/solid@0.9.18 solid-js@1.9.17
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:integration
+      - run: npm pack --dry-run --ignore-scripts
