@@ -6,10 +6,25 @@ import { normalizeSseResponse } from "../src/sse.ts";
 test("CLI advertised default budget may narrow maximum, not expand it", () => {
   const model = { maxInputTokens: 1000000, maxOutputTokens: 128000,
     contextWindow: { supportedLengths: [300000, 1000000], defaultLength: 300000 } };
-  assert.deepEqual(modelLimits(model), { context: 300000, output: 128000 });
+  assert.deepEqual(modelLimits(model), { context: 300000, input: 300000, output: 128000 });
   assert.equal(modelLimits({ ...model, contextWindow: { defaultLength: 2000000 } }).context, 1000000);
   assert.equal(modelLimits({ ...model, contextWindow: { defaultLength: 0 } }).context, 1000000);
   assert.deepEqual(modelLimits({ maxInputTokens: NaN, maxOutputTokens: -1 }), { context: 168000, output: 32000 });
+});
+test("model budget preserves normal limits and caps only impossible output", () => {
+  assert.deepEqual(modelLimits({ maxInputTokens: 192000, maxOutputTokens: 64000 }),
+    { context: 192000, input: 192000, output: 64000 });
+  assert.deepEqual(modelLimits({ maxInputTokens: 1000000, maxOutputTokens: 1048576 }),
+    { context: 1000000, input: 1000000, output: 32000 });
+  assert.deepEqual(modelLimits({ maxInputTokens: 16000, maxOutputTokens: 24000 }),
+    { context: 16000, input: 16000, output: 8000 });
+  assert.deepEqual(modelLimits({ maxInputTokens: 16000, maxOutputTokens: 16000 }),
+    { context: 16000, input: 16000, output: 8000 });
+  assert.deepEqual(modelLimits({ maxInputTokens: 200000, maxOutputTokens: 64000,
+    contextWindow: { defaultLength: 100000, supportedLengths: [100000, 200000] } }),
+    { context: 100000, input: 100000, output: 64000 });
+  assert.deepEqual(modelLimits({ maxInputTokens: 2, maxOutputTokens: 3 }),
+    { context: 2, input: 2, output: 1 });
 });
 test("onlyReasoning overrides contradictory disable declaration", () => {
   assert.deepEqual(reasoningPolicy({ onlyReasoning: true,
@@ -33,7 +48,8 @@ test("SSE preserves real tool calls, normalizes usage, survives split UTF-8", as
   const events = [
     { choices: [{ delta: { reasoning_content: "思考", tool_calls: [] } }] },
     { choices: [{ delta: { tool_calls: [{ index: 0, type: "", function: { arguments: "{}" } }] } }] },
-    { choices: null, usage: { prompt_tokens: 8, completion_tokens: 2 } },
+    { choices: null, usage: { prompt_tokens: 8, completion_tokens: 2,
+      prompt_tokens_details: { cached_tokens: 5 } } },
   ];
   const wire = events.map(e => "data: " + JSON.stringify(e) + "\r\n\r\n").join("") + "data: [DONE]\r\n\r\n";
   const bytes = new TextEncoder().encode(wire);
@@ -47,6 +63,11 @@ test("SSE preserves real tool calls, normalizes usage, survives split UTF-8", as
   assert.deepEqual(parsed[2], { choices: [], usage: events[2].usage });
   assert.ok(text.endsWith("data: [DONE]\r\n\r\n"));
   assert.equal(response.headers.get("content-length"), null);
+});
+test("SSE error payload is preserved without inventing a protocol mapping", async () => {
+  const wire = 'data: {"error":{"message":"fixture","code":"rate_limit"}}\n\n';
+  const response = normalizeSseResponse(new Response(wire, { headers: { "content-type": "text/event-stream" } }));
+  assert.equal(await response.text(), wire);
 });
 test("non-SSE responses are passed through", () => {
   const response = new Response("failure", { status: 429, headers: { "retry-after": "5" } });

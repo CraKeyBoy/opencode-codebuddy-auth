@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Plugin, Provider, Model, Credential, Integration } from "@opencode/plugin";
 import type { Context } from "@opencode/plugin/promise/plugin";
 import type { IntegrationEditor, IntegrationMethodRegistration } from "@opencode/plugin/promise/integration";
@@ -44,6 +45,7 @@ export interface CodeBuddyShared {
     accessToken: string,
     modelId?: string,
     environment?: CodeBuddyEnvironment,
+    stableConversationId?: string,
   ): Record<string, string>;
   refreshAccessToken(
     refreshToken: string,
@@ -84,7 +86,7 @@ type V2Model = Omit<
 > & {
   name: string;
   capabilities: { tools: boolean; input: string[]; output: string[] };
-  limit: { context: number; output: number };
+  limit: { context: number; input?: number; output: number };
   variants: Model.Variant[];
   settings?: Record<string, unknown>;
   body?: Record<string, unknown>;
@@ -153,6 +155,22 @@ async function resolveActiveCredential(
   return { token: credential.access, connection };
 }
 
+// Use the host connection identity, not the rotating token. Auxiliary model
+// calls have their own affinity so title/compaction requests cannot replace
+// the primary session's prefix. Never put raw host identifiers in the header.
+function sessionConversationId(
+  event: SessionHttpRequest,
+  connection: ConnectionInfo | undefined,
+  environment: CodeBuddyEnvironment,
+): string | undefined {
+  const key = connectionKey(connection);
+  if (!key || typeof event.sessionID !== "string" || !event.sessionID) return undefined;
+  return createHash("sha256").update(JSON.stringify([
+    "codebuddy-session-v1", environment.serverUrl, environment.domain,
+    key, event.sessionID, event.kind ?? "primary",
+  ])).digest("hex").slice(0, 32);
+}
+
 function isProviderNotFound(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const record = error as { _tag?: unknown; name?: unknown; status?: unknown; cause?: unknown };
@@ -179,10 +197,13 @@ export function createV2Definition(shared: CodeBuddyShared) {
       const registrations: Array<{ dispose(): Promise<void> }> = [];
       let eventTask: Promise<void> | undefined;
       let modelRefresh: Promise<void> | undefined;
+      const providerChecks = new Set<Promise<void>>();
       const cleanup = async () => {
         lifecycle.abort();
         await eventTask;
-        await modelRefresh?.catch(() => {});
+        // The host provider.get/reload API has no cancellation parameter.
+        // Drain already-started operations before disposing registrations.
+        await Promise.allSettled([...providerChecks, ...(modelRefresh ? [modelRefresh] : [])]);
         for (const registration of registrations.splice(0).reverse()) {
           try { await registration.dispose(); }
           catch { console.warn("[codebuddy] Plugin registration cleanup failed"); }
@@ -247,6 +268,11 @@ export function createV2Definition(shared: CodeBuddyShared) {
             async refresh(credential: Credential.OAuth) {
               assertCredentialOrigin(credential.metadata, environment);
               if (!credential.refresh) throw new Error("CodeBuddy credential cannot be refreshed; sign in again");
+              const refreshExpiresAt = credential.metadata?.refreshExpiresAt;
+              if (typeof refreshExpiresAt === "number" && Number.isSafeInteger(refreshExpiresAt) &&
+                  refreshExpiresAt > 0 && refreshExpiresAt <= Date.now()) {
+                throw new Error("CodeBuddy refresh token expired; sign in again");
+              }
               const refreshed = await shared.refreshAccessToken(
                 credential.refresh,
                 environment,
@@ -351,15 +377,24 @@ export function createV2Definition(shared: CodeBuddyShared) {
             if (event.location && "workspaceID" in event.location && "workspaceID" in ctx.location &&
                 event.location.workspaceID !== ctx.location.workspaceID) continue;
             if (event.type === "provider.updated") {
-              void assertProviderEnvironment().catch((error) => {
+              const task = (async () => {
                 if (lifecycle.signal.aborted) return;
-                console.warn(`[codebuddy] ${error instanceof Error ? error.message : "Provider environment mismatch"}`);
-                if (source.models.length > 0 || source.connection) {
-                  source.models = [];
-                  source.connection = undefined;
-                  void ctx.provider.reload().catch(() => {});
+                try {
+                  await assertProviderEnvironment();
+                } catch {
+                  if (lifecycle.signal.aborted) return;
+                  console.warn("[codebuddy] Provider environment check failed");
+                  if (source.models.length > 0 || source.connection) {
+                    source.models = [];
+                    source.connection = undefined;
+                    await ctx.provider.reload();
+                  }
                 }
+              })().catch(() => {
+                if (!lifecycle.signal.aborted) console.warn("[codebuddy] Provider registry refresh failed");
               });
+              providerChecks.add(task);
+              void task.then(() => providerChecks.delete(task));
               continue;
             }
             if (!["integration.updated", "credential.updated", "credential.switched"].includes(event.type)) continue;
@@ -410,7 +445,10 @@ export function createV2Definition(shared: CodeBuddyShared) {
             headers.delete("transfer-encoding");
             headers.delete("host");
             for (const [key, value] of Object.entries(
-              shared.buildAuthHeaders(active.token, model, environment),
+              shared.buildAuthHeaders(
+                active.token, model, environment,
+                sessionConversationId(event, active.connection, environment),
+              ),
             )) {
               headers.set(key, value);
             }

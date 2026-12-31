@@ -18,16 +18,34 @@ export interface ModelPolicyInput {
 const positiveInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
-export function modelLimits(m: ModelPolicyInput) {
-  const maximum = positiveInt(m.maxInputTokens) ? m.maxInputTokens : 168000;
-  const output = positiveInt(m.maxOutputTokens) ? m.maxOutputTokens : 32000;
+const FALLBACK_CONTEXT = 168000;
+const FALLBACK_OUTPUT = 32000;
+
+export function modelLimits(m: ModelPolicyInput): { context: number; input?: number; output: number } {
+  const declaredInput = positiveInt(m.maxInputTokens) && m.maxInputTokens >= 2
+    ? m.maxInputTokens : undefined;
+  // CodeBuddy advertises an input bound, not a verified independent total
+  // context window. Keep the existing conservative host context convention.
+  // Never infer total capacity by adding input and output maxima.
+  const maximum = declaredInput ?? FALLBACK_CONTEXT;
+  const advertisedOutput = positiveInt(m.maxOutputTokens) ? m.maxOutputTokens : FALLBACK_OUTPUT;
+  // An output at or above our context ceiling leaves no prompt budget.
+  // This is a local safety cap, not a claim about upstream model capability.
+  // Preserve all normal output limits and leave at least half the window for
+  // input in the anomalous case.
+  const output = advertisedOutput < maximum
+    ? advertisedOutput
+    : Math.min(FALLBACK_OUTPUT, Math.floor(maximum / 2));
   const requested = m.contextWindow?.defaultLength;
   const supported = m.contextWindow?.supportedLengths;
-  // Keep the existing OpenCode context convention until the upstream input/total
-  // contract is verified. An advertised default may narrow, but never expand it.
   const validDefault = positiveInt(requested) && requested <= maximum &&
     requested > output && (!Array.isArray(supported) || supported.includes(requested));
-  return { context: validDefault ? requested : maximum, output };
+  const context = validDefault ? requested : maximum;
+  return {
+    context,
+    ...(declaredInput !== undefined ? { input: context } : {}),
+    output,
+  };
 }
 
 export function reasoningPolicy(m: ModelPolicyInput) {

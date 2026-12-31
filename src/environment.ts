@@ -36,6 +36,25 @@ export class CatalogError extends Error {
   }
 }
 
+// Separate transport/body consumption from JSON syntax errors. A truncated
+// HTTP body can fail while reading even after fetch has returned headers.
+export async function readCatalogJson(response: Response, signal?: AbortSignal): Promise<unknown> {
+  let body: string;
+  try {
+    signal?.throwIfAborted();
+    body = await response.text();
+    signal?.throwIfAborted();
+  } catch (error) {
+    if (signal?.aborted && signal.reason?.name !== "TimeoutError") throw error;
+    throw new CatalogError("Model discovery body transport failed", true);
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new CatalogError("Invalid model discovery JSON", false);
+  }
+}
+
 export function canKeepCatalog(error: unknown, previousKey: string | undefined, activeKey: string | undefined): boolean {
   return !!activeKey && activeKey === previousKey &&
     (error instanceof CatalogError && error.retryable);

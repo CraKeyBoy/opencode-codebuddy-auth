@@ -6,7 +6,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { normalizeSseResponse } from "./sse.js";
-import { resolveTrustedEnvironment, CatalogError } from "./environment.js";
+import { resolveTrustedEnvironment, CatalogError, readCatalogJson } from "./environment.js";
 import { authHeaders, parseTokenGrant, grantState, createRefreshSingleFlight, requestTokenRefresh, RefreshError, type TokenGrant } from "./auth-lifecycle.js";
 
 const PROVIDER_ID = "codebuddy";
@@ -305,8 +305,8 @@ async function fetchRemoteModels(
     await resp.body?.cancel().catch(() => {});
     throw new CatalogError(`Model discovery failed: HTTP ${resp.status}`, resp.status === 429 || resp.status >= 500);
   }
-  const body = (await resp.json()) as RemoteConfigResponse;
-  if (body.code !== 0 || !body.data || !Array.isArray(body.data.models) || !Array.isArray(body.data.agents)) {
+  const body = (await readCatalogJson(resp, signal)) as RemoteConfigResponse;
+  if (!body || body.code !== 0 || !body.data || !Array.isArray(body.data.models) || !Array.isArray(body.data.agents)) {
     throw new CatalogError("Invalid model discovery response", false);
   }
   const allModels = body.data.models.filter(m => m && typeof m.id === "string" && typeof m.name === "string");
@@ -429,12 +429,20 @@ function buildAuthHeaders(
   accessToken: string,
   modelId?: string,
   environment = defaultEnvironment(),
+  stableConversationId?: string,
 ): Record<string, string> {
+  if (stableConversationId !== undefined && !/^[0-9a-f]{32}$/.test(stableConversationId)) {
+    throw new Error("Invalid CodeBuddy conversation ID");
+  }
   const tenantId = resolveTenantId(accessToken);
   const enterpriseId = resolveEnterpriseId(accessToken);
   const userId = resolveUserId(accessToken);
-  const conversationId = generateTraceId();
+  const conversationId = stableConversationId ?? generateTraceId();
   const messageId = generateTraceId();
+  // Preserve the legacy V1 header relationship when no session ID is supplied.
+  // In V2 each physical request gets fresh request/message/trace identifiers.
+  const requestId = stableConversationId ? generateTraceId() : messageId;
+  const conversationRequestId = stableConversationId ? generateTraceId() : messageId;
   const traceId = generateTraceId();
   const spanId = generateTraceId().slice(0, 16);
   const parentSpanId = generateTraceId().slice(0, 16);
@@ -444,9 +452,9 @@ function buildAuthHeaders(
     "Content-Type": "application/json",
     "X-Requested-With": "XMLHttpRequest",
     Authorization: `Bearer ${accessToken}`,
-    "X-Request-ID": messageId,
+    "X-Request-ID": requestId,
     "X-Conversation-ID": conversationId,
-    "X-Conversation-Request-ID": messageId,
+    "X-Conversation-Request-ID": conversationRequestId,
     "X-Conversation-Message-ID": messageId,
     "X-Agent-Intent": CONFIG.agentIntent,
     "X-IDE-Type": CONFIG.ideType,
